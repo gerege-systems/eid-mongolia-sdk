@@ -231,6 +231,7 @@ interface Spec {
   payload?: (p: Record<string, unknown>) => void;
   data?: Record<string, unknown>;
   rawPayload?: string;
+  rawHeader?: string;
   sign?: "pss" | "pkcs1" | "corrupt";
   expect?: Partial<VerifyCase["expect"]>;
   revocation?: Record<string, string> | null;
@@ -247,7 +248,7 @@ function makeCase(name: string, s: Spec, error?: string): VerifyCase {
     data: { ...data, ...(isRecord(data.fields) ? { fields: sortedFields(data.fields) } : {}) },
   };
   s.payload?.(p);
-  const input = `${b64u(goJson(header))}.${b64u(s.rawPayload ?? goJson(p))}`;
+  const input = `${b64u(s.rawHeader ?? goJson(header))}.${b64u(s.rawPayload ?? goJson(p))}`;
   const key = leaf.key;
   let sig = s.sign === "pkcs1"
     ? cryptoSign("sha256", Buffer.from(input), key)
@@ -501,3 +502,98 @@ test("qr.result / check: OK → шалгасан өгөгдөл; RUNNING; USER_R
   await assert.rejects(eid.qr.result(stored, { maxWaitMs: 5000 }), (e: unknown) => e instanceof QrError && e.code === "QR_PRESENTATION_GONE");
   await assert.rejects(eid.qr.check(stored), (e: unknown) => e instanceof QrError && e.code === "QR_PRESENTATION_GONE");
 });
+
+// ── хатуу JSON: Go reference / Java / .NET / Swift / Kotlin-тэй ижил шийдвэр (давхардсан гишүүн, хос үүсгээгүй surrogate,
+// гүн ≤ 64, fields-ийн түлхүүр = CA checkMyQRKey, бүхэл тооны хэлбэр, int64 цаг, aud EqualFold) ──
+
+const OK_JWS = LOCAL.verify.find((x) => x.name === "ok_basic")!.jws;
+const P0 = Buffer.from(OK_JWS.split(".")[1]!, "base64url").toString("utf8");
+const H0 = Buffer.from(OK_JWS.split(".")[0]!, "base64url").toString("utf8");
+const U = (h: string) => "\\u" + h;
+const withExtra = (extra: string) => P0.slice(0, -1) + extra + "}";
+const rep1 = (s: string, from: string, to: string) => {
+  assert.ok(s.includes(from), from);
+  return s.replace(from, () => to);
+};
+
+async function strictCode(spec: Spec, rpUUID = RP_UUID): Promise<string> {
+  const c = makeCase("strict", spec);
+  const trust = { trustAnchorsPem: [ROOT.pem], intermediatesPem: [], allowedIssuerSkis: [CA_SKI], revocation: stubRevocation(c.revocation) };
+  try {
+    await verifyQrPresentation(c.jws, { ...c.expect, rpUUID, now: new Date(c.expect.now * 1000) }, trust);
+    return "OK";
+  } catch (e) {
+    assert.ok(e instanceof QrError, String(e));
+    return e.code;
+  }
+}
+
+test("хатуу JSON: давхардсан гишүүн header / payload / data / fields-ийн түвшинд, үл мэдэх claim дотор зөвшөөрнө", async () => {
+  assert.equal(await strictCode({ rawPayload: '{"iss":"https://evil.example",' + P0.slice(1) }), "QR_JWS_MALFORMED");
+  assert.equal(await strictCode({ rawPayload: '{"' + U("0069") + 'ss":"https://evil.example",' + P0.slice(1) }), "QR_JWS_MALFORMED");
+  assert.equal(await strictCode({ rawHeader: '{"typ":"eidmn-myqr+jwt",' + H0.slice(1) }), "QR_HEADER_INVALID");
+  assert.equal(await strictCode({ rawPayload: rep1(P0, '"source":"citizenid"', '"source":"dan","source":"citizenid"') }), "QR_DATA_INVALID");
+  assert.equal(await strictCode({ rawPayload: rep1(P0, '"given_name":"Бат"', '"given_name":"Бат","given_name":"Дорж"') }), "QR_DATA_INVALID");
+  assert.equal(await strictCode({ rawPayload: withExtra(',"ext":{"a":1,"a":[{"b":2,"b":3}]}') }), "OK");
+  // BOM хоосон зай биш; JSON хоосон зай зөвшөөрөгдөнө.
+  assert.equal(await strictCode({ rawPayload: "\ufeff" + P0 }), "QR_JWS_MALFORMED");
+  assert.equal(await strictCode({ rawHeader: " \r\n\t" + H0 + "\n", rawPayload: "\n " + P0 + " \t" }), "OK");
+});
+
+test("хатуу JSON: хос үүсгээгүй surrogate escape хаана ч хүлээн авахгүй", async () => {
+  const lone = U("d800");
+  const low = U("dc00");
+  const cases: [Spec, string][] = [
+    [{ rawPayload: rep1(P0, '"Бат"', '"' + lone + 'x"') }, "QR_DATA_INVALID"],
+    [{ rawPayload: rep1(P0, '"reg_no"', '"' + low + '"') }, "QR_DATA_INVALID"],
+    [{ rawPayload: rep1(P0, '"source":', '"' + low + '":1,"source":') }, "QR_DATA_INVALID"],
+    [{ rawPayload: rep1(P0, '"citizenid"', '"' + low + '"') }, "QR_DATA_INVALID"],
+    [{ rawPayload: rep1(P0, `"iss":"${ISSUER}"`, '"iss":"' + low + '"') }, "QR_CLAIMS_INVALID"],
+    [{ rawHeader: rep1(H0, "eidmn-myqr+jwt", lone) }, "QR_HEADER_INVALID"],
+    [{ rawPayload: '{"' + low + '":1,' + P0.slice(1) }, "QR_JWS_MALFORMED"],
+    [{ rawPayload: withExtra(',"ext":[{"a":"' + lone + '"}]') }, "QR_JWS_MALFORMED"],
+    [{ rawPayload: withExtra(',"ext":"' + lone + U("0041") + '"') }, "QR_JWS_MALFORMED"],
+    [{ rawPayload: withExtra(',"ext":"' + U("de00") + U("d83d") + '"') }, "QR_JWS_MALFORMED"],
+    [{ rawPayload: rep1(withExtra(',"ext":"\\\\ud800"'), '"Бат"', '"' + U("d83d") + U("de00") + "\ufffd" + '"') }, "OK"],
+  ];
+  for (const [spec, want] of cases) assert.equal(await strictCode(spec), want, spec.rawPayload ?? spec.rawHeader);
+});
+
+test("хатуу JSON: fields-ийн түлхүүр = CA checkMyQRKey (U+FFFD хориотой)", async () => {
+  for (const k of [U("fffd"), "a\ufffdb", "a\u0085", "a" + U("001f"), "", "к".repeat(65)]) {
+    assert.equal(await strictCode({ rawPayload: rep1(P0, '"reg_no"', '"' + k + '"') }), "QR_DATA_INVALID", k);
+  }
+  assert.equal(await strictCode({ rawPayload: rep1(P0, '"reg_no"', '"' + "к".repeat(63) + '😀"') }), "OK");
+});
+
+test("хатуу JSON: массив / объектын үүр ≤ 64 (гадна объект орно), iterative", async () => {
+  const depth = "[".repeat(63) + "]".repeat(63);
+  assert.equal(await strictCode({ rawPayload: withExtra(',"ext":' + depth) }), "OK");
+  assert.equal(await strictCode({ rawPayload: withExtra(',"ext":[' + depth + "]") }), "QR_JWS_MALFORMED");
+  assert.equal(await strictCode({ rawPayload: withExtra(',"ext":' + "[".repeat(400_000)) }), "QR_JWS_MALFORMED");
+  assert.equal(await strictCode({ rawHeader: rep1(H0, '"PS256"', "[" + depth + "]") }), "QR_HEADER_INVALID");
+});
+
+test("хатуу JSON: iat/exp = int64 бүхэл тоо, Go-ийн int64 цагийн арифметик", async () => {
+  const times = (iat: string, exp: string) => P0.replace(/"iat":-?\d+,"exp":-?\d+/, () => `"iat":${iat},"exp":${exp}`);
+  assert.equal(await strictCode({ rawPayload: times(`${T}.0`, `${T + 300}`) }), "QR_CLAIMS_INVALID");
+  assert.equal(await strictCode({ rawPayload: times(`${T}`, `${T + 300}e0`) }), "QR_CLAIMS_INVALID");
+  assert.equal(await strictCode({ rawPayload: times("9223372036854775807", "-9223372036854775808") }), "QR_EXPIRED");
+  assert.equal(await strictCode({ rawPayload: times("9223372036854775507", "9223372036854775807") }), "QR_EXPIRED");
+  assert.equal(await strictCode({ rawPayload: times("9223371974719178707", "9223371974719179007") }), "QR_NOT_YET_VALID");
+  assert.equal(await strictCode({ rawPayload: times("9223372036854775808", "1") }), "QR_CLAIMS_INVALID");
+});
+
+test("aud: Go strings.EqualFold", async () => {
+  const p = rep1(P0, `"aud":"${RP_UUID}"`, '"aud":"rp-\u017fet"');
+  assert.equal(await strictCode({ rawPayload: p }, "RP-SET"), "OK");
+  assert.equal(await strictCode({ rawPayload: p }, "rp-\u0130et"), "QR_AUDIENCE_MISMATCH");
+  assert.equal(await strictCode({ rawPayload: rep1(P0, `"aud":"${RP_UUID}"`, '"aud":"rp-\u0130"') }, "rp-i"), "QR_AUDIENCE_MISMATCH");
+  assert.equal(await strictCode({ rawPayload: rep1(P0, `"aud":"${RP_UUID}"`, '"aud":"\u212a"') }, "k"), "OK");
+});
+
+test("мөр таслал: JWS-ийн ард \\n → QR_JWS_MALFORMED", async () => {
+  assert.equal(await strictCode({ jws: OK_JWS + "\n" }), "QR_JWS_MALFORMED");
+  assert.equal(await strictCode({ rawPayload: rep1(P0, '"citizenid"', '"dan\\n"') }), "QR_DATA_INVALID");
+});
+

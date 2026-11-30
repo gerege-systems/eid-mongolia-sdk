@@ -161,7 +161,7 @@ const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
 const SEGMENT_RE = /^[A-Za-z0-9_-]+$/;
 const STD_B64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 const SOURCE_RE = /^[a-z0-9_-]{1,32}$/;
-const KEY_FORBIDDEN_RE = /[\u0000-\u001f\u007f-\u009f]/;
+const KEY_FORBIDDEN_RE = /[\u0000-\u001f\u007f-\u009f\ufffd]/; // CA checkMyQRKey (U+FFFD орно)
 const LONE_SURROGATE_RE = /\p{Cs}/u;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -183,20 +183,226 @@ export function qrStatement(rpName: string): string {
   return `Та ${rpName}-д «Миний мэдээлэл» хэсгийн бүх мэдээллийг хуваалцах гэж байна`;
 }
 
-function isObj(v: unknown): v is Record<string, unknown> {
-  return !!v && typeof v === "object" && !Array.isArray(v);
-}
-
-/** base64url (canonical) → UTF-8 (хатуу) → JSON; алдаа бол undefined. */
-function jsonSegment(seg: string): unknown {
+/** base64url (canonical) → UTF-8 (хатуу) текст; алдаа бол undefined. */
+function segmentText(seg: string): string | undefined {
   try {
     const b = Buffer.from(seg, "base64url");
     if (b.toString("base64url") !== seg) return undefined;
-    return JSON.parse(utf8.decode(b));
+    return utf8.decode(b);
   } catch {
     return undefined;
   }
 }
+
+// ── хатуу JSON (Go verifyQR / Java / .NET / Swift / Kotlin-тэй ижил дүрэм) ──
+// JSON.parse давхардсан түлхүүрийн сүүлийнхийг авдаг, гүнийг хязгаарладаггүй, хос үүсгээгүй surrogate escape-ийг
+// хүлээн авдаг тул header / payload / data / fields-ийн түвшинд өөрсдөө задална: яг нэг объект, тэр түвшинд давхардсан
+// нэргүй (escape тайлсны дараа; хос үүсгээгүй surrogate нь нэрэнд U+FFFD), массив / объектын үүр ≤ 64 (гадна объект
+// орно), объектын дараа зөвхөн JSON хоосон зай (BOM биш). Гишүүний утгыг түүхий текстээр хадгалж, уншихдаа JSON.parse.
+
+const MAX_JSON_DEPTH = 64;
+const JSON_WS = new Set([" ", "\t", "\n", "\r"]);
+const HEX4_RE = /^[0-9A-Fa-f]{4}$/;
+
+const skipWs = (s: string, p: number): number => {
+  while (p < s.length && JSON_WS.has(s[p]!)) p++;
+  return p;
+};
+
+/** p дахь JSON мөрийн literal → хаалтын хашилтын дараах индекс, эсвэл -1. */
+function skipString(s: string, p: number): number {
+  for (let i = p + 1; i < s.length; ) {
+    const c = s.charCodeAt(i);
+    if (c === 0x22) return i + 1;
+    if (c < 0x20) return -1;
+    if (c !== 0x5c) {
+      i++;
+      continue;
+    }
+    const e = s[i + 1];
+    if (e === "u") {
+      if (!HEX4_RE.test(s.slice(i + 2, i + 6))) return -1;
+      i += 6;
+    } else if (e !== undefined && '"\\/bfnrt'.includes(e)) {
+      i += 2;
+    } else {
+      return -1;
+    }
+  }
+  return -1;
+}
+
+/** p дахь RFC 8259 тоо → дараах индекс, эсвэл -1. */
+const NUMBER_RE = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
+function skipNumber(s: string, p: number): number {
+  NUMBER_RE.lastIndex = p;
+  const m = NUMBER_RE.exec(s);
+  return m ? p + m[0].length : -1;
+}
+
+/** "нэр" : → утгын индекс, эсвэл -1. */
+function memberName(s: string, p: number): number {
+  if (s[p] !== '"') return -1;
+  p = skipString(s, p);
+  if (p < 0) return -1;
+  p = skipWs(s, p);
+  return s[p] === ":" ? skipWs(s, p + 1) : -1;
+}
+
+/** p-ээс эхлэх гишүүний нэг утга (iterative; гадна объектын доор ≤ 63 үүр) → дараах индекс, эсвэл -1. */
+function skipValue(s: string, p: number): number {
+  const stack: boolean[] = []; // true = объект
+  for (;;) {
+    const c = s[p];
+    if (c === "{" || c === "[") {
+      if (stack.length === MAX_JSON_DEPTH - 1) return -1;
+      stack.push(c === "{");
+      p = skipWs(s, p + 1);
+      if (s[p] === (c === "{" ? "}" : "]")) {
+        stack.pop();
+        p++;
+      } else {
+        if (c === "{" && (p = memberName(s, p)) < 0) return -1;
+        continue;
+      }
+    } else if (c === '"') {
+      if ((p = skipString(s, p)) < 0) return -1;
+    } else if (c === "t" || c === "f" || c === "n") {
+      const w = c === "t" ? "true" : c === "f" ? "false" : "null";
+      if (!s.startsWith(w, p)) return -1;
+      p += w.length;
+    } else if (c === "-" || (c !== undefined && c >= "0" && c <= "9")) {
+      if ((p = skipNumber(s, p)) < 0) return -1;
+    } else {
+      return -1;
+    }
+    for (;;) {
+      if (stack.length === 0) return p;
+      p = skipWs(s, p);
+      const d = s[p];
+      const obj = stack[stack.length - 1]!;
+      if (d === ",") {
+        p = skipWs(s, p + 1);
+        if (obj && (p = memberName(s, p)) < 0) return -1;
+        break;
+      }
+      if (d !== (obj ? "}" : "]")) return -1;
+      stack.pop();
+      p++;
+    }
+  }
+}
+
+/** Хос үүсгээгүй surrogate (код нэгж) → U+FFFD (Go unquote-ийн нэрийн дүрэм). */
+const fffdLone = (k: string): string => k.replace(/\p{Cs}/gu, "�");
+
+/** Нэг JSON объектын гишүүд (нэр → түүхий утга) дарааллаар, эсвэл undefined (объект биш, давхардсан нэр, хэт гүн, илүү өгөгдөл). */
+function jsonMembers(s: string | undefined): Map<string, string> | undefined {
+  if (!s) return undefined;
+  let p = skipWs(s, 0);
+  if (s[p] !== "{") return undefined;
+  p = skipWs(s, p + 1);
+  const out = new Map<string, string>();
+  if (s[p] === "}") {
+    p++;
+  } else {
+    for (;;) {
+      if (s[p] !== '"') return undefined;
+      const e = skipString(s, p);
+      if (e < 0) return undefined;
+      const k = fffdLone(JSON.parse(s.slice(p, e)) as string);
+      if (out.has(k)) return undefined;
+      p = skipWs(s, e);
+      if (s[p] !== ":") return undefined;
+      p = skipWs(s, p + 1);
+      const ve = skipValue(s, p);
+      if (ve < 0) return undefined;
+      out.set(k, s.slice(p, ve));
+      p = skipWs(s, ve);
+      const c = s[p++];
+      if (c === "}") break;
+      if (c !== ",") return undefined;
+      p = skipWs(s, p);
+    }
+  }
+  return skipWs(s, p) === s.length ? out : undefined;
+}
+
+/** JSON массивын (шалгасан) элементүүдийн түүхий текст, эсвэл undefined. */
+function jsonElements(raw: string | undefined): string[] | undefined {
+  if (!raw || raw[0] !== "[") return undefined;
+  const out: string[] = [];
+  let p = skipWs(raw, 1);
+  if (raw[p] === "]") return out;
+  for (;;) {
+    const e = skipValue(raw, p);
+    if (e < 0) return undefined;
+    out.push(raw.slice(p, e));
+    p = skipWs(raw, e);
+    const c = raw[p++];
+    if (c === "]") return out;
+    if (c !== ",") return undefined;
+    p = skipWs(raw, p);
+  }
+}
+
+/** Go jsonString: raw нь JSON мөр бөгөөд хос үүсгээгүй surrogate escape-гүй бол утга, эс бөгөөс undefined. */
+function jsonStr(raw: string | undefined): string | undefined {
+  if (!raw || raw[0] !== '"') return undefined;
+  const v = JSON.parse(raw) as string;
+  return LONE_SURROGATE_RE.test(v) ? undefined : v;
+}
+
+/** Go jsonInt: raw нь int64-д багтах бүхэл тооны literal бол BigInt, эс бөгөөс undefined. */
+function jsonInt(raw: string | undefined): bigint | undefined {
+  if (!raw || !/^-?(?:0|[1-9][0-9]*)$/.test(raw)) return undefined;
+  const v = BigInt(raw);
+  return v === BigInt.asIntN(64, v) ? v : undefined;
+}
+
+/** Шалгасан JSON текстийн аль нэг мөрөнд хос үүсгээгүй surrogate escape байгаа эсэх. */
+function jsonLoneSurrogate(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] !== "\\") continue;
+    if (s[i + 1] !== "u") {
+      i++;
+      continue;
+    }
+    const r = parseInt(s.slice(i + 2, i + 6), 16);
+    i += 5;
+    if (r < 0xd800 || r > 0xdfff) continue;
+    const r2 = s[i + 1] === "\\" && s[i + 2] === "u" ? parseInt(s.slice(i + 3, i + 7), 16) : -1;
+    if (r >= 0xdc00 || !(r2 >= 0xdc00 && r2 <= 0xdfff)) return true;
+    i += 6;
+  }
+  return false;
+}
+
+/**
+ * Go strings.EqualFold: Unicode-ийн энгийн case folding-оор тэнцүү, code point тус бүрээр (U+0130 / U+0131 зөвхөн
+ * өөртэйгөө).
+ */
+function qrEqualFold(a: string, b: string): boolean {
+  const x = [...a];
+  const y = [...b];
+  if (x.length !== y.length) return false;
+  const fold = (c: string) => (c === "İ" || c === "ı" ? c : c.toUpperCase().length === 1 ? c.toUpperCase().toLowerCase() : c.toLowerCase());
+  for (let i = 0; i < x.length; i++) {
+    let s = x[i]!;
+    let t = y[i]!;
+    if (s === t) continue;
+    if (t.codePointAt(0)! < s.codePointAt(0)!) [s, t] = [t, s];
+    if (t.codePointAt(0)! < 0x80) {
+      if (s >= "A" && s <= "Z" && t === s.toLowerCase()) continue;
+      return false;
+    }
+    const fs = fold(s);
+    const ft = fold(t);
+    if (fs !== ft || [...fs].length !== 1) return false;
+  }
+  return true;
+}
+
 
 /** Хатуу стандарт base64 (padding-тай, мөр таслалгүй, canonical); алдаа бол undefined. */
 function stdBase64(s: string): Buffer | undefined {
@@ -214,35 +420,40 @@ function revocationOf(trust: TrustConfig): RevocationChecker {
   return trust.revocation ?? (defaultChecker ??= ocspRevocationChecker());
 }
 
-function checkData(d: unknown): QrClaims["data"] {
+function checkData(raw: string | undefined): QrClaims["data"] {
   const bad = (why: string) => fail("QR_DATA_INVALID", why);
-  if (!isObj(d)) throw bad("data объект биш");
-  for (const k of Object.keys(d)) if (k !== "source" && k !== "fields" && k !== "photo") throw bad("data-д илүү гишүүн");
-  if (typeof d.source !== "string" || !SOURCE_RE.test(d.source)) throw bad("source буруу");
-  if (!isObj(d.fields)) throw bad("fields объект биш");
-  const keys = Object.keys(d.fields);
-  if (keys.length > QR_LIMITS.maxFields) throw bad(`fields > ${QR_LIMITS.maxFields}`);
-  for (const k of keys) {
+  const d = jsonMembers(raw);
+  if (!d) throw bad("data объект биш");
+  for (const k of d.keys()) if (k !== "source" && k !== "fields" && k !== "photo") throw bad("data-д илүү гишүүн");
+  const source = jsonStr(d.get("source"));
+  if (source === undefined || !SOURCE_RE.test(source)) throw bad("source буруу");
+  const fm = jsonMembers(d.get("fields"));
+  if (!fm) throw bad("fields объект биш");
+  if (fm.size > QR_LIMITS.maxFields) throw bad(`fields > ${QR_LIMITS.maxFields}`);
+  const fields: Record<string, string> = {};
+  for (const [k, raw] of fm) {
     const n = [...k].length;
     if (n < 1 || n > QR_LIMITS.maxKeyChars || KEY_FORBIDDEN_RE.test(k) || LONE_SURROGATE_RE.test(k)) throw bad("түлхүүр буруу");
-    const v = d.fields[k];
-    if (typeof v !== "string") throw bad("утга string биш");
-    if (Buffer.byteLength(v, "utf8") > QR_LIMITS.maxValueBytes || v.includes("\u0000") || LONE_SURROGATE_RE.test(v)) {
+    const v = jsonStr(raw);
+    if (v === undefined) throw bad("утга string биш");
+    if (Buffer.byteLength(v, "utf8") > QR_LIMITS.maxValueBytes || v.includes("\u0000")) {
       throw bad(`утга > ${QR_LIMITS.maxValueBytes} байт эсвэл буруу тэмдэгт`);
     }
+    Object.defineProperty(fields, k, { value: v, enumerable: true, writable: true, configurable: true });
   }
   let photo: string | undefined;
-  if ("photo" in d) {
-    if (typeof d.photo !== "string") throw bad("photo string биш");
-    const b = stdBase64(d.photo);
+  if (d.has("photo")) {
+    const ph = jsonStr(d.get("photo"));
+    if (ph === undefined) throw bad("photo string биш");
+    const b = stdBase64(ph);
     if (!b) throw bad("photo base64 биш");
     if (b.length > QR_LIMITS.maxPhotoBytes) throw bad(`photo > ${QR_LIMITS.maxPhotoBytes} байт`);
     if (b.length < 3 || b[0] !== 0xff || b[1] !== 0xd8 || b[2] !== 0xff) throw bad("photo JPEG биш");
-    photo = d.photo;
+    photo = ph;
   }
   // Гэрээний §1.3: fields хоосон бол photo заавал.
-  if (keys.length === 0 && photo === undefined) throw bad("fields хоосон, photo алга");
-  return { source: d.source, fields: d.fields as Record<string, string>, ...(photo !== undefined ? { photo } : {}) };
+  if (fm.size === 0 && photo === undefined) throw bad("fields хоосон, photo алга");
+  return { source, fields, ...(photo !== undefined ? { photo } : {}) };
 }
 
 /**
@@ -265,14 +476,13 @@ export async function verifyQrPresentation(jws: string, expect: QrExpect, trust:
 
   // 2–3. header, x5c
   const badHeader = (why: string) => fail("QR_HEADER_INVALID", why);
-  const hdr = jsonSegment(h64);
-  if (!isObj(hdr)) throw badHeader("header JSON объект биш");
-  const hk = Object.keys(hdr);
-  if (hk.length !== 3 || !hk.includes("alg") || !hk.includes("typ") || !hk.includes("x5c")) throw badHeader("header зөвхөн alg, typ, x5c");
-  if (hdr.alg !== "PS256") throw badHeader("alg PS256 биш");
-  if (hdr.typ !== "eidmn-myqr+jwt") throw badHeader("typ eidmn-myqr+jwt биш");
-  const x5c = hdr.x5c;
-  if (!Array.isArray(x5c) || x5c.length !== 2 || !x5c.every((c) => typeof c === "string" && c.length > 0)) {
+  const hdr = jsonMembers(segmentText(h64));
+  if (!hdr) throw badHeader("header JSON объект биш (эсвэл давхардсан / хэт гүн)");
+  if (hdr.size !== 3 || !hdr.has("alg") || !hdr.has("typ") || !hdr.has("x5c")) throw badHeader("header зөвхөн alg, typ, x5c");
+  if (jsonStr(hdr.get("alg")) !== "PS256") throw badHeader("alg PS256 биш");
+  if (jsonStr(hdr.get("typ")) !== "eidmn-myqr+jwt") throw badHeader("typ eidmn-myqr+jwt биш");
+  const x5c = jsonElements(hdr.get("x5c"))?.map(jsonStr);
+  if (!x5c || x5c.length !== 2 || !x5c.every((c) => typeof c === "string" && c.length > 0)) {
     throw badHeader("x5c 2 гэрчилгээ биш");
   }
   const certs = (x5c as string[]).map((c) => {
@@ -341,44 +551,59 @@ export async function verifyQrPresentation(jws: string, expect: QrExpect, trust:
   }
   if (!sigOk) throw fail("QR_SIGNATURE_INVALID", "гарын үсэг таарсангүй");
 
-  // 7. payload, claim
-  const c = jsonSegment(p64);
-  if (!isObj(c)) throw fail("QR_JWS_MALFORMED", "payload JSON объект биш");
+  // 7. payload, claim (Go parseQRPayload-ийн дараалал)
+  const pText = segmentText(p64);
+  const c = jsonMembers(pText);
+  if (!pText || !c) throw fail("QR_JWS_MALFORMED", "payload JSON объект биш (эсвэл давхардсан / хэт гүн)");
   const badClaims = (why: string) => fail("QR_CLAIMS_INVALID", why);
-  if (c.iss !== (expect.issuer || DEFAULT_QR_ISSUER)) throw badClaims("iss таарсангүй");
+  const str: Record<string, string> = {};
+  for (const k of ["iss", "sub", "aud", "rp_name", "sid", "nonce", "statement"] as const) {
+    const v = jsonStr(c.get(k));
+    if (v === undefined) throw badClaims(`${k} string биш`);
+    str[k] = v;
+  }
+  const iatB = jsonInt(c.get("iat"));
+  const expB = jsonInt(c.get("exp"));
+  if (iatB === undefined || expB === undefined) throw badClaims("iat/exp бүхэл тоо биш");
+  if (str.iss !== (expect.issuer || DEFAULT_QR_ISSUER)) throw badClaims("iss таарсангүй");
   const subj = parseSubject(leaf);
-  if (typeof c.sub !== "string" || !subj.serialNumber || c.sub !== subj.serialNumber) throw badClaims("sub ≠ гэрчилгээний serialNumber");
-  for (const k of ["rp_name", "statement", "nonce", "sid", "aud"] as const) if (typeof c[k] !== "string") throw badClaims(`${k} string биш`);
-  if (!Number.isSafeInteger(c.iat) || !Number.isSafeInteger(c.exp)) throw badClaims("iat/exp бүхэл тоо биш");
-  if (c.statement !== qrStatement(c.rp_name as string)) throw badClaims("statement таарсангүй");
-  const iat = c.iat as number;
-  const exp = c.exp as number;
+  if (!str.sub || str.sub !== subj.serialNumber) throw badClaims("sub ≠ гэрчилгээний serialNumber");
+  if (str.statement !== qrStatement(str.rp_name!)) throw badClaims("statement таарсангүй");
 
   // 8–10. RP, session, nonce
-  if (!expect.rpUUID || (c.aud as string).toLowerCase() !== expect.rpUUID.toLowerCase()) throw fail("QR_AUDIENCE_MISMATCH", "aud (RP UUID) таарсангүй");
-  if (!expect.sessionId || c.sid !== expect.sessionId) throw fail("QR_SESSION_MISMATCH", "sid таарсангүй");
-  if (!expect.nonce || c.nonce !== expect.nonce) throw fail("QR_NONCE_MISMATCH", "nonce таарсангүй");
+  if (!expect.rpUUID || !qrEqualFold(str.aud!, expect.rpUUID)) throw fail("QR_AUDIENCE_MISMATCH", "aud (RP UUID) таарсангүй");
+  if (!expect.sessionId || str.sid !== expect.sessionId) throw fail("QR_SESSION_MISMATCH", "sid таарсангүй");
+  if (!expect.nonce || str.nonce !== expect.nonce) throw fail("QR_NONCE_MISMATCH", "nonce таарсангүй");
 
-  // 11. хугацаа
-  const now = nowMs / 1000;
-  if (exp - iat <= 0 || exp - iat > QR_MAX_AGE_SECONDS) throw badClaims(`exp − iat ∉ (0, ${QR_MAX_AGE_SECONDS}]`);
-  if (iat > now + QR_CLOCK_SKEW_SECONDS) throw fail("QR_NOT_YET_VALID", "iat ирээдүйд");
-  if (now >= exp + QR_CLOCK_SKEW_SECONDS) throw fail("QR_EXPIRED", "presentation-ийн хугацаа дууссан");
+  // 11. хугацаа — Go-ийн int64 арифметик (exp − iat wrap; time.Unix(s) = s + 62135596800 int64-д wrap; Add saturate)
+  const span = BigInt.asIntN(64, expB - iatB);
+  if (span <= 0n || span > BigInt(QR_MAX_AGE_SECONDS)) throw badClaims(`exp − iat ∉ (0, ${QR_MAX_AGE_SECONDS}]`);
+  const U = 62135596800n;
+  const skew = BigInt(QR_CLOCK_SKEW_SECONDS);
+  const nowSec = BigInt(Math.floor(nowMs / 1000)) + U;
+  if (BigInt.asIntN(64, iatB + U) > nowSec + skew) throw fail("QR_NOT_YET_VALID", "iat ирээдүйд");
+  const expSec = BigInt.asIntN(64, expB + U);
+  const expEnd = expSec + skew > 0x7fffffffffffffffn ? 0x7fffffffffffffffn : expSec + skew;
+  if (nowSec >= expEnd) throw fail("QR_EXPIRED", "presentation-ийн хугацаа дууссан");
+  const iat = Number(iatB);
+  const exp = Number(expB);
 
   // 12. өгөгдөл
-  const data = checkData(c.data);
+  const data = checkData(c.get("data"));
+  // Хатуу JSON: хос үүсгээгүй surrogate escape хаана ч үгүй (үл мэдэх claim-ийг энд барина).
+  if (jsonLoneSurrogate(pText)) throw fail("QR_JWS_MALFORMED", "payload-д хос үүсгээгүй surrogate escape");
 
   // 13. үр дүн
   const claims: QrClaims = {
-    iss: c.iss as string,
-    sub: c.sub,
-    aud: c.aud as string,
-    rp_name: c.rp_name as string,
-    sid: c.sid as string,
-    nonce: c.nonce as string,
+    iss: str.iss!,
+    sub: str.sub!,
+    aud: str.aud!,
+    rp_name: str.rp_name!,
+    sid: str.sid!,
+    nonce: str.nonce!,
     iat,
     exp,
-    statement: c.statement as string,
+    statement: str.statement!,
     data,
   };
   return {
@@ -389,7 +614,7 @@ export async function verifyQrPresentation(jws: string, expect: QrExpect, trust:
     ...(data.photo !== undefined ? { photo: new Uint8Array(Buffer.from(data.photo, "base64")) } : {}),
     signer: {
       certificate: leaf,
-      etsi: c.sub,
+      etsi: str.sub!,
       ...(subj.givenName ? { givenName: subj.givenName } : {}),
       ...(subj.surname ? { surname: subj.surname } : {}),
       ...(subj.commonName ? { commonName: subj.commonName } : {}),
