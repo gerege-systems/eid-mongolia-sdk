@@ -594,7 +594,7 @@ function checkObjStmIds(doc: Uint8Array): void {
   // (precheck encrypted()), so its headers are not read here.
   if (r.trailerValue().keys().includes("Encrypt")) return;
   const xr = r.xref;
-  const members =new Map<string, { c: ObjPtr; m: [number, number][] }>();
+  const members = new Map<string, { c: ObjPtr; m: [number, number][] }>();
   for (const e of xr) {
     if (!e.inStream) continue;
     const k = `${e.stream.id} ${e.stream.gen}`;
