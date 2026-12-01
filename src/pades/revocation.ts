@@ -100,28 +100,41 @@ export interface CRLExtension {
 function parseExtensions(n: Node): CRLExtension[] {
   const out: CRLExtension[] = [];
   for (const ext of children(expect(n, TAG.SEQUENCE, "extensions"))) {
-    const e = children(expect(ext, TAG.SEQUENCE, "extension"));
-    let i = 0;
-    const id = oidString(expect(e[i++], TAG.OID, "extnID").value);
+    // cryptobyte-ийн дарааллаар: OID, (BOOLEAN), OCTET STRING; араас нь юу байсан ч уншихгүй (Go parseExtension).
+    const v = expect(ext, TAG.SEQUENCE, "extension").value;
+    const idn = expect(readNode(v, 0), TAG.OID, "extnID");
+    let p = idn.raw.length;
     let critical = false;
-    if (e[i]?.tag === TAG.BOOLEAN) {
-      const b = e[i++]!.value;
+    if (v[p] === TAG.BOOLEAN) {
+      const bn = readNode(v, p);
+      const b = bn.value;
       if (b.length !== 1 || (b[0] !== 0x00 && b[0] !== 0xff)) throw new Error("CRL extension: critical BOOLEAN буруу");
       critical = b[0] === 0xff;
+      p += bn.raw.length;
     }
-    const value = expect(e[i], TAG.OCTET_STRING, "extnValue").value;
-    out.push({ oid: id, critical, value });
+    const value = expect(readNode(v, p), TAG.OCTET_STRING, "extnValue").value;
+    out.push({ oid: oidString(idn.value), critical, value });
   }
   return out;
 }
 
-/** CRL мөрийн reasonCode (ENUMERATED); буруу кодчилол → алдаа (Go ParseRevocationList). */
+/**
+ * DER INTEGER / ENUMERATED-ийн агуулга → тоо, Go шиг: хоосон биш, minimal кодчилолтой, bits ≤ 32 бол int32-д (encoding/asn1
+ * Enumerated — OCSP revocationReason), 64 бол int64-д (cryptobyte ReadASN1Enum — CRL reasonCode) багтана; эс бөгөөс алдаа.
+ */
+export function derEnum(v: Uint8Array, bits: 32 | 64): number {
+  if (v.length === 0 || v.length > 8) throw new Error("ENUMERATED буруу");
+  if (v.length > 1 && ((v[0] === 0x00 && !(v[1]! & 0x80)) || (v[0] === 0xff && v[1]! & 0x80))) throw new Error("ENUMERATED minimal биш");
+  const x = intValue(v);
+  if (bits === 32 && (x < -(2n ** 31n) || x >= 2n ** 31n)) throw new Error("ENUMERATED хэт их");
+  return Number(x);
+}
+
+/** CRL мөрийн reasonCode (ENUMERATED); буруу кодчилол → алдаа (Go ParseRevocationList, ReadASN1Enum). */
 function reasonCodeOf(exts: CRLExtension[]): number {
-  const e = exts.find((x) => x.oid === OID_ENTRY_REASON_CODE);
-  if (!e) return 0;
-  const v = expect(readNode(e.value, 0), TAG.ENUMERATED, "reasonCode").value;
-  if (v.length === 0 || v.length > 8) throw new Error("CRL reasonCode буруу");
-  return Number(intValue(v));
+  let r = 0;
+  for (const e of exts) if (e.oid === OID_ENTRY_REASON_CODE) r = derEnum(expect(readNode(e.value, 0), TAG.ENUMERATED, "reasonCode").value, 64);
+  return r;
 }
 
 const OID_AKI = "2.5.29.35";
@@ -147,14 +160,15 @@ export function parseCRL(der: Uint8Array): ParsedCRL | undefined {
     const revoked: ParsedCRL["revoked"] = [];
     if (f[i]?.tag === TAG.SEQUENCE) {
       for (const e of children(f[i++]!)) {
-        const p = children(expect(e, TAG.SEQUENCE, "entry"));
-        const extensions = p[2] ? parseExtensions(p[2]) : [];
-        revoked.push({
-          serial: intValue(expect(p[0], TAG.INTEGER, "serial").value),
-          time: fromPrecise(parsePreciseTime(p[1]!)),
-          reason: reasonCodeOf(extensions),
-          extensions,
-        });
+        // cryptobyte-ийн дарааллаар (Go ParseRevocationList): serial, цаг, SEQUENCE бол өргөтгөлүүд; өөр / илүү элементийг
+        // уншихгүй — CRL-ийг хаяхгүй.
+        const v = expect(e, TAG.SEQUENCE, "entry").value;
+        const sn = expect(readNode(v, 0), TAG.INTEGER, "serial");
+        const tn = readNode(v, sn.raw.length);
+        if (!isTime(tn)) return undefined;
+        const p = sn.raw.length + tn.raw.length;
+        const extensions = v[p] === TAG.SEQUENCE ? parseExtensions(readNode(v, p)) : [];
+        revoked.push({ serial: intValue(sn.value), time: fromPrecise(parsePreciseTime(tn)), reason: reasonCodeOf(extensions), extensions });
       }
     }
     let authorityKeyId: Uint8Array = new Uint8Array();

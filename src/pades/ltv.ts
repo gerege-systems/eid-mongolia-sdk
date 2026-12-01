@@ -1,12 +1,12 @@
 // RFC 3161 TSA (Go reference pades/tsa.go) ба DSS-ийн OCSP/CRL цуглуулалт (pades/ltv.go). Хүсэлтийн DER нь Go-ийн
 // digitorus/timestamp ба x/crypto/ocsp-ийн гаргадагтай байт-ижил (golden fixture-ийн түлхүүр = body-ийн sha256).
 
-import { TAG, bigFromBytes, children, expect, intFromBig, intValue, nullDer, octet, oid, oidString, parseOne, parsePreciseTime, seq, type Node, type PreciseTime } from "./asn1.js";
+import { TAG, bigFromBytes, children, expect, intFromBig, intValue, nullDer, octet, oid, oidString, parseOne, parsePreciseTime, readNode, seq, type Node, type PreciseTime } from "./asn1.js";
 import { equal, toHex } from "./bytes.js";
 import { parseSignedData, verifySignedData } from "./cms.js";
 import { sha1, sha256 } from "./crypto.js";
 import type { Fetcher } from "./fetch.js";
-import { CertificateRevokedError, crlRevokedIn, crlScopeOf, freshAt, ocspCertIDMatches, ocspResponderOK, parseCRL } from "./revocation.js";
+import { CertificateRevokedError, derEnum, crlRevokedIn, crlScopeOf, freshAt, ocspCertIDMatches, ocspResponderOK, parseCRL } from "./revocation.js";
 import { OID, checkSignature, checkSignatureFrom, isTSASigningCert, parseCertificate, verifyChain, verifySignature, type Certificate } from "./x509.js";
 import { ZERO_TIME, fromDate, fromPrecise, isZero, type GoTime } from "./validate/gofmt.js";
 
@@ -163,14 +163,16 @@ export async function parseOCSP(der: Uint8Array, serial: bigint | undefined, iss
   const st = single[1]!;
   const status = st.tag === 0x80 ? "good" : st.tag === 0xa1 ? "revoked" : st.tag === 0x82 ? "unknown" : undefined;
   if (!status) throw new Error("OCSP certStatus");
-  const revokedAt = status === "revoked" ? parsePreciseTime(expect(children(st)[0], TAG.GeneralizedTime, "revocationTime")) : undefined;
+  // RevokedInfo (Go x/crypto/ocsp revokedInfo, encoding/asn1): revocationTime, дараа нь [0] EXPLICIT CRLReason (байвал;
+  // minimal, int32); араас нь юу байсан ч үл тооно (encoding/asn1 бүтцийн илүү элементийг алгасдаг).
+  let revokedAt: PreciseTime | undefined;
   let revocationReason = 0;
   if (status === "revoked") {
-    const rr = children(st)[1];
-    if (rr !== undefined) {
-      const v = expect(children(expect(rr, 0xa0, "revocationReason"))[0], TAG.ENUMERATED, "CRLReason").value;
-      if (v.length === 0 || v.length > 8) throw new Error("OCSP revocationReason");
-      revocationReason = Number(intValue(v));
+    const rt = expect(readNode(st.value, 0), TAG.GeneralizedTime, "revocationTime");
+    revokedAt = parsePreciseTime(rt);
+    const p = rt.raw.length;
+    if (st.value[p] === 0xa0) {
+      revocationReason = derEnum(expect(readNode(readNode(st.value, p).value, 0), TAG.ENUMERATED, "CRLReason").value, 32);
     }
   }
   const thisUpdate = parsePreciseTime(expect(single[2], TAG.GeneralizedTime, "thisUpdate"));

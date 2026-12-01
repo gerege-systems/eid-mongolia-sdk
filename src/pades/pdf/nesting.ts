@@ -539,6 +539,7 @@ class Scan {
     const l = new Lex(data, 0);
     let pairs = 0;
     let posSum = 0;
+    let firstDone = false; // бүхэл бус offset олон байж болно — `first`-ийг нэг л удаа шалгана (Go)
     for (let i = 0; i < info.nCount; i++) {
       if (l.next() === Tok.EOF) break;
       pairs++;
@@ -546,7 +547,8 @@ class Scan {
       const at = BigInt.asIntN(64, info.first + off);
       if (at < 0n) throw new StructureError();
       posSum += at < BigInt(n) ? Number(at) : n;
-      if (at >= BigInt(data.length)) continue;
+      if (at >= BigInt(data.length) || (at === info.first && firstDone)) continue;
+      firstDone ||= at === info.first;
       if (this.budget < 0) throw new StructureError();
       this.object(data, Number(at), false);
     }

@@ -560,7 +560,7 @@ function applyFilter(r: Reader, data: Uint8Array, name: string, param: Value): U
  */
 class ObjStmIndex {
   private readonly lx: Lexer;
-  private readonly offs = new Map<number, number>();
+  private readonly offs = new Map<number, bigint>();
   private read = 0;
   private done = false;
   private err: unknown;
@@ -572,7 +572,8 @@ class ObjStmIndex {
     this.lx = new Lexer(data, 0, true);
   }
 
-  lookup(id: number): number | undefined {
+  /** Гишүүний offset (Go int64, bigint — /First-тэй int64-ийн wrap-тай нэмнэ). */
+  lookup(id: number): bigint | undefined {
     const hit = this.offs.get(id);
     if (hit !== undefined) return hit;
     if (this.err !== undefined) throw this.err;
@@ -592,7 +593,7 @@ class ObjStmIndex {
         break;
       }
       const idn = idt instanceof PInt ? Number(BigInt.asUintN(32, idt.v)) : 0;
-      const o = offt instanceof PInt ? Number(offt.v) : 0;
+      const o = offt instanceof PInt ? offt.v : 0n;
       if (!this.offs.has(idn)) this.offs.set(idn, o);
       if (idn === id) return o;
     }
@@ -740,8 +741,11 @@ export class Reader {
   }
 
   private readXrefTable(b: Lexer): void {
-    let table: Xref[] = [];
-    this.readXrefTableData(b, table);
+    // Мөрүүдийг сийрэг (дугаар → мөр) цуглуулна: «16777215 1» шиг хэсгийн эхлэл /Size-аар таслахаас өмнө 2^24 мөрийн
+    // массив үүсгэхгүй. Үр дүн нь Go-ийн (digitorus) хүснэгттэй ижил: урт = max(дугаар)+1, /Size-аас их бол /Size.
+    const table = new Map<number, Xref>();
+    const len = { n: 0 };
+    this.readXrefTableData(b, table, len);
     const trailer = b.readObject();
     if (!(trailer instanceof Map)) throw new PdfError("malformed PDF: xref table not followed by trailer dictionary");
     const seen = new Set<number>();
@@ -755,21 +759,23 @@ export class Reader {
       if (off < 0 || off >= this.bytes.length) throw new PdfError("xref Prev буруу");
       const pb = new Lexer(this.bytes, off);
       if (!isKw(pb.readToken(), "xref")) throw new PdfError("malformed PDF: xref Prev does not point to xref");
-      this.readXrefTableData(pb, table);
+      this.readXrefTableData(pb, table, len);
       const t2 = pb.readObject();
       if (!(t2 instanceof Map)) throw new PdfError("malformed PDF: xref Prev table not followed by trailer dictionary");
       prevoff = t2.get("Prev");
     }
     const size = trailer.get("Size");
     if (!(size instanceof PInt)) throw new PdfError("malformed PDF: trailer missing /Size entry");
-    if (Number(size.v) < table.length) table = table.slice(0, Math.max(0, Number(size.v)));
+    const n = Number(size.v) < len.n ? Math.max(0, Number(size.v)) : len.n;
+    const dense: Xref[] = Array.from({ length: n }, ZERO_XREF);
+    for (const [x, e] of table) if (x < n) dense[x] = e;
     this.xrefType = "table";
-    this.xref = table;
+    this.xref = dense;
     this.trailer = trailer;
     this.trailerPtr = NO_PTR;
   }
 
-  private readXrefTableData(b: Lexer, table: Xref[]): void {
+  private readXrefTableData(b: Lexer, table: Map<number, Xref>, len: { n: number }): void {
     for (;;) {
       const tok = b.readToken();
       if (isKw(tok, "trailer")) break;
@@ -786,9 +792,9 @@ export class Reader {
           throw new PdfError("malformed xref table");
         }
         const x = start + i;
-        while (table.length <= x) table.push(ZERO_XREF());
-        if (alloc.k === "n" && table[x]!.offset === 0) {
-          table[x] = { ptr: { id: x, gen: Number(gen.v) & 0xffff }, inStream: false, stream: NO_PTR, offset: Number(off.v) };
+        if (len.n <= x) len.n = x + 1;
+        if (alloc.k === "n" && (table.get(x)?.offset ?? 0) === 0) {
+          table.set(x, { ptr: { id: x, gen: Number(gen.v) & 0xffff }, inStream: false, stream: NO_PTR, offset: Number(off.v) });
         }
       }
     }
@@ -849,8 +855,11 @@ export class Reader {
         if (strm.kind() !== "stream") throw new PdfError("not a stream");
         if (strm.key("Type").name() !== "ObjStm") throw new PdfError("not an object stream");
         const n = strm.key("N").int64();
-        const first = strm.key("First").int64();
-        if (first === 0) throw new PdfError("missing First");
+        // /First + offset нь Go-ийн уншигч шиг int64 (wrap-тай) — 2^53-аас их утгад ч checkStructure-ийн шалгасан байрлал
+        // (nesting.ts objStmData) уншигдана.
+        const fv = strm.key("First").data;
+        const first = fv instanceof PInt ? fv.v : 0n;
+        if (first === 0n) throw new PdfError("missing First");
         // Толгойг нэг л удаа (хэрэгтэй хүртлээ) уншиж индекслэнэ — гишүүн бүрд stream-ийг дахин задалж толгойг эхнээс нь
         // уншвал n гишүүнтэй ObjStm-д O(n × өгөгдөл). Утга нь өмнөх давталттай ижил: эхний таарсан хос, бүхэл биш id/off
         // → 0, /N эсвэл EOF хүртэл; толгойн алдаа зөвхөн тэр хүртэл олдоогүй гишүүнд. First-id-match (uint32) is the Go
@@ -860,7 +869,7 @@ export class Reader {
         const o = ix.lookup(ptr.id);
         if (o !== undefined) {
           const b = new Lexer(ix.data, 0, true);
-          b.seek(first + o);
+          b.seek(Number(BigInt.asIntN(64, first + o)));
           x = asObj(b.readObject()) ?? null;
           break;
         }

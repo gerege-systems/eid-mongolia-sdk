@@ -31,6 +31,7 @@ interface Val {
   len(): number;
   kind(): string;
   streamData(): Uint8Array;
+  rawString(): Uint8Array;
 }
 interface CertStatus {
   issued: boolean;
@@ -49,7 +50,7 @@ interface Internals {
   extract(doc: Uint8Array): Promise<{ sigs: { leaf?: Uint8Array; dss?: { certs: Uint8Array[]; ocsps: Uint8Array[]; crls: Uint8Array[] } }[] }>;
   parseCertificate(der: Uint8Array): Cert;
   intValue(v: Uint8Array): bigint;
-  Reader: new (b: Uint8Array) => { resolve(parent: unknown, x: unknown): Val; trailerValue(): Val };
+  Reader: new (b: Uint8Array) => { resolve(parent: unknown, x: unknown): Val; trailerValue(): Val; xref: unknown[] };
   PRef: new (id: number, gen: number) => unknown;
   NO_PTR: unknown;
   PdfError: new (m: string) => Error;
@@ -58,14 +59,28 @@ interface Internals {
   StructureError: new () => Error;
   appendDSS(signed: Uint8Array, d: { certs: Uint8Array[]; ocsps: Uint8Array[]; crls: Uint8Array[]; contents: Uint8Array }): Promise<Uint8Array>;
   docIdFromStamps(doc: Uint8Array, verified: Map<number, { end: number; seal: boolean }>): string;
+  derEnum(v: Uint8Array, bits: 32 | 64): number;
+  parseOCSP(der: Uint8Array, serial: bigint | undefined, issuer: undefined): Promise<{ status: string; revocationReason: number }>;
+  OnlineStatus: new (f: unknown, fallback: unknown, now: GoTime) => { certStatus(c: Cert, i: Cert, at: GoTime): Promise<CertStatus> };
+  DSSStatus: new (dss: unknown, now: GoTime) => { certStatus(c: Cert, i: Cert, at: GoTime): Promise<CertStatus> };
+  Fetcher: new (fetchFn: unknown, upgrade: boolean) => unknown;
+  seq(...c: Uint8Array[]): Uint8Array;
+  tlv(tag: number, ...c: Uint8Array[]): Uint8Array;
+  oid(s: string): Uint8Array;
+  octet(b: Uint8Array): Uint8Array;
+  intFromBig(v: bigint): Uint8Array;
+  nullDer(): Uint8Array;
+  parseOne(b: Uint8Array): unknown;
 }
 
 const r = await build({
   stdin: {
     contents: [
-      `export { parseCRL, crlScopeOf, crlRevokedIn, benignTSARevocation, ocspResponderOK } from "./src/pades/revocation.ts";`,
-      `export { parseOCSPFrom } from "./src/pades/ltv.ts";`,
-      `export { addRevocation } from "./src/pades/validate/evaluate.ts";`,
+      `export { parseCRL, crlScopeOf, crlRevokedIn, benignTSARevocation, ocspResponderOK, derEnum } from "./src/pades/revocation.ts";`,
+      `export { parseOCSPFrom, parseOCSP } from "./src/pades/ltv.ts";`,
+      `export { addRevocation, OnlineStatus, DSSStatus } from "./src/pades/validate/evaluate.ts";`,
+      `export { Fetcher } from "./src/pades/fetch.ts";`,
+      `export { seq, tlv, oid, octet, intFromBig, nullDer, parseOne } from "./src/pades/asn1.ts";`,
       `export { extract } from "./src/pades/validate/extract.ts";`,
       `export { parseCertificate } from "./src/pades/x509.ts";`,
       `export { intValue } from "./src/pades/asn1.ts";`,
@@ -221,7 +236,7 @@ const latin1 = (s: string) => new Uint8Array(Buffer.from(s, "latin1"));
 const PAD = "%" + "-".repeat(240) + "\n";
 
 /** Objects 1… in order, classic xref (Go fxPDF). */
-function fxPDF(objs: string[]): Uint8Array {
+function fxPDF(objs: string[], extraXref = ""): Uint8Array {
   let out = "%PDF-1.4\n%\xe2\xe3\xcf\xd3\n" + PAD;
   const offs: number[] = [];
   objs.forEach((o, i) => {
@@ -231,6 +246,7 @@ function fxPDF(objs: string[]): Uint8Array {
   const x = out.length;
   out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
   for (const o of offs) out += `${String(o).padStart(10, "0")} 00000 n \n`;
+  out += extraXref;
   out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${x}\n%%EOF\n`;
   return latin1(out);
 }
@@ -239,7 +255,7 @@ function fxPDF(objs: string[]): Uint8Array {
  * xref-stream PDF: 1 Catalog; 2 an uncompressed /Type /ObjStm holding object 3 (the integer 10); 4 a stream whose header
  * is `stream4`; 5 the xref stream (`xrefExtra` added to its dictionary). `objstmExtra` goes into object 2's dictionary.
  */
-function objstmPDF(stream4: string, objstmExtra = "", xrefExtra = ""): Uint8Array {
+function objstmPDF(stream4: string, objstmExtra = "", xrefExtra = "", stm = { data: "3 0 10", first: "4" }): Uint8Array {
   let out = "%PDF-1.7\n" + PAD;
   const off: number[] = [];
   const obj = (n: number, body: string) => {
@@ -247,8 +263,8 @@ function objstmPDF(stream4: string, objstmExtra = "", xrefExtra = ""): Uint8Arra
     out += `${n} 0 obj\n${body}\nendobj\n`;
   };
   obj(1, "<< /Type /Catalog >>");
-  const data = "3 0 10";
-  obj(2, `<< /Type /ObjStm /N 1 /First 4 /Length ${data.length}${objstmExtra} >>\nstream\n${data}\nendstream`);
+  const data = stm.data;
+  obj(2, `<< /Type /ObjStm /N 1 /First ${stm.first} /Length ${data.length}${objstmExtra} >>\nstream\n${data}\nendstream`);
   obj(4, `${stream4}\nstream\n0123456789\nendstream`);
   off[5] = out.length;
   const row = (t: number, f2: number, f3: number) => String.fromCharCode(t, (f2 >>> 24) & 255, (f2 >>> 16) & 255, (f2 >>> 8) & 255, f2 & 255, (f3 >> 8) & 255, f3 & 255);
@@ -390,4 +406,150 @@ test("reader: predictor /Columns out of range is a PdfError, not a RangeError", 
     const { v } = streamOf(doc, 1);
     assert.throws(() => v.streamData(), (e: unknown) => e instanceof I.PdfError && /Columns/.test((e as Error).message), cols);
   }
+});
+
+test("object-stream member positions beyond 2^53: the reader reads what the structure check checked (int64, as Go)", () => {
+  for (const [first, off] of [
+    ["4611686018427388904", "-4611686018427387894"],
+    ["-4611686018427387894", "4611686018427388904"],
+  ]) {
+    // First + offset = 1010 in int64; in doubles the sum is 1024.
+    const data = `3 ${off}`.padEnd(1010, " ") + "(A)".padEnd(14, " ") + "(B)";
+    const doc = objstmPDF("<< /Length 10 >>", "", "", { data, first });
+    assert.equal(structureRejects(doc), false, first);
+    const v = new I.Reader(doc).resolve(I.NO_PTR, new I.PRef(3, 0));
+    assert.equal(v.kind(), "string", first);
+    assert.equal(Buffer.from(v.rawString()).toString("latin1"), "A", first);
+  }
+});
+
+test("structure pre-check: an object stream's first member is scanned once, however many offsets are not integers (Go firstDone)", () => {
+  const n = 200;
+  const head = "1 x ".repeat(n);
+  const big = "[" + "0 ".repeat(50_000) + "]";
+  const data = head + big;
+  const doc = fxPDF(["<< /Type /Catalog >>", `<< /Type /ObjStm /N ${n} /First ${head.length} /Length ${data.length} >>\nstream\n${data}\nendstream`]);
+  assert.equal(structureRejects(doc), false);
+});
+
+test("reader: an xref subsection far beyond /Size is cut to /Size (sparse, no 2^24-row table)", () => {
+  const doc = fxPDF(["<< /Type /Catalog >>"], "16777215 1\n0000000009 00000 n \n");
+  assert.equal(new I.Reader(doc).xref.length, 2);
+});
+
+test("ENUMERATED reasons decode as Go: minimal DER, int32 (OCSP) / int64 (CRL)", () => {
+  const b = (...x: number[]) => Uint8Array.from(x);
+  assert.equal(I.derEnum(b(4), 32), 4);
+  assert.equal(I.derEnum(b(0x80), 32), -128);
+  assert.throws(() => I.derEnum(b(0x00, 0x04), 32));
+  assert.throws(() => I.derEnum(b(0xff, 0x80), 64));
+  assert.throws(() => I.derEnum(b(), 64));
+  assert.throws(() => I.derEnum(b(0x00, 0x80, 0, 0, 0), 32));
+  assert.equal(I.derEnum(b(0x00, 0x80, 0, 0, 0), 64), 2 ** 31);
+});
+
+const gt = (s: string) => I.tlv(0x18, latin1(s));
+const ut = (s: string) => I.tlv(0x17, latin1(s));
+
+/** An unsigned BasicOCSPResponse (parseOCSP without an issuer checks no signature) with the given RevokedInfo content. */
+function ocspRevoked(info: Uint8Array[]): Uint8Array {
+  const certID = I.seq(I.seq(I.oid("1.3.14.3.2.26"), I.nullDer()), I.octet(new Uint8Array(20)), I.octet(new Uint8Array(20)), I.intFromBig(7n));
+  const single = I.seq(certID, I.tlv(0xa1, ...info), gt("20261014040000Z"));
+  const tbs = I.seq(I.tlv(0xa1, I.seq()), gt("20261014040000Z"), I.seq(single));
+  const basic = I.seq(tbs, I.seq(I.oid("1.2.840.113549.1.1.11"), I.nullDer()), I.tlv(0x03, Uint8Array.of(0, 0)));
+  return I.seq(I.tlv(0x0a, Uint8Array.of(0)), I.tlv(0xa0, I.seq(I.oid("1.3.6.1.5.5.7.48.1.1"), I.octet(basic))));
+}
+
+test("OCSP revoked status: an extra element is ignored (Go encoding/asn1), a non-minimal reason rejects the response", async () => {
+  const t = gt("20261014030000Z");
+  const extra = await I.parseOCSP(ocspRevoked([t, I.intFromBig(5n)]), 7n, undefined);
+  assert.deepEqual([extra.status, extra.revocationReason], ["revoked", 0]);
+  const reason = await I.parseOCSP(ocspRevoked([t, I.tlv(0xa0, I.tlv(0x0a, Uint8Array.of(4)))]), 7n, undefined);
+  assert.deepEqual([reason.status, reason.revocationReason], ["revoked", 4]);
+  const withExtra = await I.parseOCSP(ocspRevoked([t, I.tlv(0xa0, I.tlv(0x0a, Uint8Array.of(5))), I.intFromBig(1n)]), 7n, undefined);
+  assert.equal(withExtra.revocationReason, 5);
+  await assert.rejects(I.parseOCSP(ocspRevoked([t, I.tlv(0xa0, I.tlv(0x0a, Uint8Array.of(0, 4)))]), 7n, undefined));
+});
+
+/** An unsigned CRL (parseCRL checks no signature) with one entry: serial 7, then the given extra elements. */
+function crlWith(entryExtra: Uint8Array[]): Uint8Array {
+  const entry = I.seq(I.intFromBig(7n), ut("261014030000Z"), ...entryExtra);
+  const tbs = I.seq(I.intFromBig(1n), I.seq(I.oid("1.2.840.113549.1.1.11")), I.seq(), ut("261014030000Z"), I.seq(entry));
+  return I.seq(tbs, I.seq(I.oid("1.2.840.113549.1.1.11")), I.tlv(0x03, Uint8Array.of(0, 0)));
+}
+const reasonExt = (enc: number[]) => I.seq(I.seq(I.oid("2.5.29.21"), I.octet(I.tlv(0x0a, Uint8Array.from(enc)))));
+
+test("CRL entries: a non-SEQUENCE third element is ignored (Go crypto/x509), a non-minimal reasonCode rejects the CRL", () => {
+  const extra = I.parseCRL(crlWith([I.intFromBig(9n)])) as { revoked: { serial: bigint; reason: number }[] } | undefined;
+  assert.ok(extra);
+  assert.deepEqual(extra.revoked.map((e) => [e.serial, e.reason]), [[7n, 0]]);
+  const r = I.parseCRL(crlWith([reasonExt([4])])) as { revoked: { reason: number }[] } | undefined;
+  assert.equal(r?.revoked[0]?.reason, 4);
+  assert.equal(I.parseCRL(crlWith([reasonExt([0, 4])])), undefined);
+});
+
+test("delegated responder: SHA-1 signed, or issued by a CA without keyCertSign → not used", async () => {
+  const { leaf, dss } = await caseDSS("dss-ocsp-delegated");
+  let checked = 0;
+  for (const der of dss.ocsps) {
+    let resp: Awaited<ReturnType<Internals["parseOCSPFrom"]>>;
+    try {
+      resp = await I.parseOCSPFrom(der, I.intValue(leaf.serial), issuer04);
+    } catch {
+      continue;
+    }
+    if (!resp.certificate) continue;
+    assert.equal(await I.ocspResponderOK(resp, issuer04), true);
+    const sha1 = I.parseOne(I.seq(I.oid("1.2.840.113549.1.1.5"), I.nullDer()));
+    assert.equal(await I.ocspResponderOK({ ...resp, certificate: { ...resp.certificate, sigAlg: sha1 } }, issuer04), false, "SHA-1");
+    assert.equal(await I.ocspResponderOK(resp, { ...issuer04, keyUsage: 1 << 6 } as Cert), false, "no keyCertSign");
+    checked++;
+  }
+  assert.ok(checked > 0);
+});
+
+test("StreamGuard: the indirect /Length object's 4 KiB boundary (64-byte reads)", () => {
+  // `2 0 obj\n` + pad + `10\nendobj` + the byte that ends the keyword = 18 + pad bytes read.
+  for (const [pad, unsafe] of [[4078, false], [4079, true]] as const) {
+    const doc = fxPDF(["<< /Length 2 0 R >>\nstream\n0123456789\nendstream", " ".repeat(pad) + "10"]);
+    const { r, v } = streamOf(doc, 1);
+    assert.equal(new I.StreamGuard(r).unsafe(v), unsafe, String(pad));
+  }
+});
+
+test("online TSA status: a benign online revocation merges with DSS keyCompromise; a keyCompromise online one stands", async () => {
+  const tsa = I.parseCertificate(pemDER("golden/pki/tsa.pem")) as Cert & { rawIssuer: Uint8Array; rawSubject: Uint8Array };
+  const tsaIssuer = ["root", "02", "03", "04"]
+    .map((n) => I.parseCertificate(pemDER(`golden/pki/${n}.pem`)) as Cert & { rawSubject: Uint8Array })
+    .find((c) => Buffer.compare(Buffer.from(c.rawSubject), Buffer.from(tsa.rawIssuer)) === 0)!;
+  assert.ok(tsaIssuer, "TSA issuer");
+  const docDSS = async (name: string) => (await I.extract(read(`validate/input/${name}.pdf`))).sigs[0]!.dss!;
+  const tsaOCSP = async (name: string): Promise<Uint8Array> => {
+    for (const der of (await docDSS(name)).ocsps) {
+      try {
+        if ((await I.parseOCSPFrom(der, I.intValue(tsa.serial), tsaIssuer)).status === "revoked") return der;
+      } catch {
+        // another certificate's response
+      }
+    }
+    throw new Error(`${name}: no revoked TSA OCSP`);
+  };
+  const now = at("2026-10-14T04:00:30Z");
+  const gen = at("2026-10-14T04:00:01Z");
+  const status = async (onlineDER: Uint8Array, dssCase: string): Promise<CertStatus> => {
+    const fetchFn = async (_url: string, init: { method: string }) => ({
+      status: init.method === "POST" ? 200 : 404,
+      arrayBuffer: async () => (init.method === "POST" ? onlineDER : new Uint8Array()).slice().buffer,
+    });
+    const online = new I.OnlineStatus(new I.Fetcher(fetchFn, false), new I.DSSStatus(await docDSS(dssCase), now), now);
+    return online.certStatus(tsa, tsaIssuer, gen);
+  };
+  const benign = await tsaOCSP("dss-tsa-revoked-after-signing-cessation");
+  const compromise = await tsaOCSP("dss-tsa-revoked");
+  let s = await status(benign, "dss-tsa-revoked");
+  assert.deepEqual([s.revoked, s.reason, s.revokedAt?.sec], [true, 1, at("2026-10-14T03:00:00Z").sec], "benign online + keyCompromise DSS");
+  s = await status(compromise, "dss-tsa-revoked-after-signing-cessation");
+  assert.deepEqual([s.revoked, s.reason, s.revokedAt?.sec], [true, 1, at("2026-10-14T03:00:00Z").sec], "keyCompromise online + benign DSS");
+  s = await status(benign, "dss-tsa-revoked-after-signing-cessation");
+  assert.deepEqual([s.revoked, s.reason], [true, 5], "benign online + benign DSS");
 });

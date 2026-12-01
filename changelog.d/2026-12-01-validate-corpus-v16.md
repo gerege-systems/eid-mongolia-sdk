@@ -39,9 +39,24 @@ Newly rejected documents (`PDF_INVALID`; `prepare`, `suggestPlacement`, `complet
   or a reference in `/Predictor`, `/Columns` or a `/DecodeParms` array element, in any stream (any reference in an xref
   stream's `/DecodeParms`).
 
-Reader hardening found while porting (no verdict change): a predictor `/Columns` outside 0…2^20 that reaches the reader
-is a `PdfError` (was a `RangeError` treated as out-of-memory, or a buffer sized by the attacker's value); empty xref rows
-share one object, so an xref subsection starting near 2^24 no longer allocates ~0.7 GB.
+Known limit (same as Go, by the same corpus-pinned bounds): a single very large document is rejected until the PDF layer
+indexes object streams in every SDK — a tagged document whose more than about 55 000 elements are in object streams of
+200 members (as some PDF libraries write it) now gets `PDF_INVALID`. This SDK's reader already decodes each object stream
+once, but the bounds are shared so that every SDK gives the same verdict.
+
+Reader hardening found while porting:
+
+- A predictor `/Columns` outside 0…2^20 that reaches the reader is a `PdfError` (was a `RangeError` treated as
+  out-of-memory, or a buffer sized by the attacker's value).
+- Object-stream member positions are computed as Go does (`/First` + offset in int64 with wrap-around); before, values
+  beyond 2^53 lost precision, so the reader could read an object the structure check had not checked and resolve a
+  member differently from Go.
+- An xref table is collected sparsely and cut to `/Size` before the table is built, so a subsection such as `16777215 1`
+  no longer allocates a 2^24-row table; empty rows share one object.
+- OCSP `revocationReason` and CRL `reasonCode` are decoded as Go does (minimal DER; int32 / int64); an extra element in an
+  OCSP `revoked` status or a CRL entry is ignored as in Go, instead of discarding the whole response or CRL.
+- The structure check no longer re-scans an object stream's first member once per non-integer offset (Go `firstDone`), so
+  such a document is not rejected for running out of scan budget where Go accepts it.
 
 CA operators: retire a timestamp-authority certificate by revoking it with reason superseded (4) or
 cessationOfOperation (5); revoking with keyCompromise, unspecified or no reason makes every timestamp it issued
