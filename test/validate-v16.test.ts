@@ -217,9 +217,12 @@ test("AddRevocation: earliest time; a compromise-type reason from any source win
 
 const latin1 = (s: string) => new Uint8Array(Buffer.from(s, "latin1"));
 
+/** The reader finds %%EOF / startxref in the last 200 bytes (Go library): every hand-built document is at least that long. */
+const PAD = "%" + "-".repeat(240) + "\n";
+
 /** Objects 1… in order, classic xref (Go fxPDF). */
 function fxPDF(objs: string[]): Uint8Array {
-  let out = "%PDF-1.4\n%\xe2\xe3\xcf\xd3\n";
+  let out = "%PDF-1.4\n%\xe2\xe3\xcf\xd3\n" + PAD;
   const offs: number[] = [];
   objs.forEach((o, i) => {
     offs.push(out.length);
@@ -237,7 +240,7 @@ function fxPDF(objs: string[]): Uint8Array {
  * is `stream4`; 5 the xref stream (`xrefExtra` added to its dictionary). `objstmExtra` goes into object 2's dictionary.
  */
 function objstmPDF(stream4: string, objstmExtra = "", xrefExtra = ""): Uint8Array {
-  let out = "%PDF-1.7\n";
+  let out = "%PDF-1.7\n" + PAD;
   const off: number[] = [];
   const obj = (n: number, body: string) => {
     off[n] = out.length;
