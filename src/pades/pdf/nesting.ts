@@ -8,7 +8,7 @@
 
 import { fromLatin1 } from "../bytes.js";
 import { InflateLimitError, zlibInflatePrefix } from "./inflate.js";
-import { PRef, PStream, Reader, isOOM, type ObjPtr, type PObj } from "./reader.js";
+import { NO_PTR, PRef, PStream, Reader, isOOM, type ObjPtr, type PObj } from "./reader.js";
 
 /** PDF объектын массив/толийн давхарлалтын дээд гүн (Go validate.MaxNesting). */
 export const MAX_NESTING = 256;
@@ -510,6 +510,7 @@ export function checkStructure(doc: Uint8Array): void {
   }
   if (s.bigSize || s.sections > MAX_XREF_SECTIONS || s.xrefEntries > MAX_XREF_SIZE) throw new StructureError();
   checkObjStmGraph(doc);
+  checkObjStmIds(doc);
 }
 
 /**
@@ -567,4 +568,180 @@ function walkRefs(v: PObj | undefined, depth: number, fn: (p: ObjPtr) => void): 
   if (v instanceof PRef) fn({ id: v.id, gen: v.gen });
   else if (v instanceof Map) for (const x of v.values()) walkRefs(x, depth + 1, fn);
   else if (Array.isArray(v)) for (const x of v) walkRefs(x, depth + 1, fn);
+}
+
+/**
+ * Go checkObjStmIDs (PRECHECKS #2b): every reader must find the same object-stream member. The reader here (pdf/reader.ts,
+ * a port of the Go library) takes the FIRST header pair whose uint32 id equals the object number; the validator
+ * (validate/pdfobj.ts) and the native SDKs take the pair at the xref entry's index. Fail-closed (StructureError) for every
+ * object stream named by an entry of the effective xref, when an integer header id is negative, ≥ 2^21 or not an int64,
+ * appears twice, or an xref entry (object n, this container, index k) has no header pair k or pair k's id ≠ n. Members
+ * no xref entry names are tolerated unless they break the id rules. The header is read like the Go library (HeaderLex);
+ * a container the reader cannot read (not a /Type /ObjStm stream, undecodable, > 32 MiB decoded) fails every lookup in
+ * every reader and is skipped. After this check, the reader's first-id-match lookup and the index lookup agree for every
+ * object the xref places in an object stream: pair k is the only pair with id n and ids < 2^21 survive uint32 unchanged.
+ */
+function checkObjStmIds(doc: Uint8Array): void {
+  let r: Reader;
+  try {
+    r = new Reader(doc);
+  } catch (e) {
+    if (isOOM(e)) throw e;
+    return;
+  }
+  // An encrypted document's object streams are ciphertext to this reader (it does not decrypt; the Go library does and
+  // checks the plaintext header). Every operation rejects such a document as PDF_ENCRYPTED by the same trailer key
+  // (precheck encrypted()), so its headers are not read here.
+  if (r.trailerValue().keys().includes("Encrypt")) return;
+  const xr = r.xref;
+  const members = new Map<string, { c: ObjPtr; m: [number, number][] }>();
+  for (const e of xr) {
+    if (!e.inStream) continue;
+    const k = `${e.stream.id} ${e.stream.gen}`;
+    let g = members.get(k);
+    if (g === undefined) members.set(k, (g = { c: e.stream, m: [] }));
+    g.m.push([e.ptr.id, e.offset]);
+  }
+  for (const { c, m } of members.values()) {
+    if (c.id >= xr.length || xr[c.id]!.ptr.id !== c.id || xr[c.id]!.ptr.gen !== c.gen) continue;
+    const ids = objStmHeaderIds(r, c);
+    if (ids === undefined) continue;
+    for (const [n, k] of m) if (k < 0 || k >= ids.length || ids[k] !== n) throw new StructureError();
+  }
+}
+
+/** Go objStmHeaderIDs: the ids of container c's header pairs as the library reads them (non-integer → 0); undefined = unreadable. */
+function objStmHeaderIds(r: Reader, c: ObjPtr): number[] | undefined {
+  let data: Uint8Array;
+  let n: number;
+  try {
+    const v = r.resolve(NO_PTR, new PRef(c.id, c.gen));
+    if (v.kind() !== "stream" || v.key("Type").name() !== "ObjStm") return undefined;
+    n = v.key("N").int64();
+    data = v.streamData(true);
+  } catch (e) {
+    if (isOOM(e)) throw e;
+    return undefined;
+  }
+  if (data.length > MAX_OBJSTM_BYTES) return undefined;
+  const h = new HeaderLex(data);
+  const ids: number[] = [];
+  const seen = new Set<number>();
+  for (let i = 0; i < n; i++) {
+    const tok = h.token();
+    if (tok === undefined) break;
+    let id = 0;
+    if (INT_RE.test(tok)) {
+      const v = BigInt(tok);
+      if (v < 0n || v >= BigInt(MAX_XREF_SIZE) || seen.has(Number(v))) throw new StructureError();
+      id = Number(v);
+      seen.add(id);
+    }
+    if (h.token() === undefined) break; // end of data or a token the library rejects: this pair is never matched
+    ids.push(id);
+  }
+  return ids;
+}
+
+const isHex = (c: number): boolean => (c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66) || (c >= 0x41 && c <= 0x46);
+
+/**
+ * Go headerLex — the library's readToken as an object-stream header reads it: a keyword / number is returned as its text;
+ * a delimiter token ([ ] { } << >>), a string or a name is consumed and returned as "" (not an integer → 0). undefined at
+ * the end of data or at a token the library rejects (a lone ")" or ">", an unterminated or malformed string, a malformed
+ * # escape in a name).
+ */
+class HeaderLex {
+  private pos = 0;
+
+  constructor(private readonly b: Uint8Array) {}
+
+  token(): string | undefined {
+    const b = this.b;
+    while (this.pos < b.length) {
+      if (isSpace(b[this.pos]!)) this.pos++;
+      else if (b[this.pos] === 0x25) {
+        while (this.pos < b.length && b[this.pos] !== 0x0d && b[this.pos] !== 0x0a) this.pos++;
+      } else break;
+    }
+    if (this.pos >= b.length) return undefined;
+    const c = b[this.pos]!;
+    const next = this.pos + 1 < b.length ? b[this.pos + 1]! : 0;
+    if (c === 0x5b || c === 0x5d || c === 0x7b || c === 0x7d) {
+      this.pos++;
+      return "";
+    }
+    if ((c === 0x3c || c === 0x3e) && next === c) {
+      this.pos += 2;
+      return "";
+    }
+    if (c === 0x3c) {
+      this.pos++;
+      return this.hexString() ? "" : undefined;
+    }
+    if (c === 0x28) {
+      this.pos++;
+      return this.literalString() ? "" : undefined;
+    }
+    if (c === 0x2f) {
+      this.pos++;
+      return this.name() ? "" : undefined;
+    }
+    if (c === 0x29 || c === 0x3e) return undefined;
+    const s = this.pos;
+    while (this.pos < b.length && !isSpace(b[this.pos]!) && !isDelim(b[this.pos]!)) this.pos++;
+    return fromLatin1(b, s, this.pos);
+  }
+
+  /** After "<": digit pairs (whitespace anywhere) up to ">"; a non-hex byte or the end of data fails. */
+  private hexString(): boolean {
+    const next = (): number | undefined => {
+      while (this.pos < this.b.length && isSpace(this.b[this.pos]!)) this.pos++;
+      if (this.pos >= this.b.length) return undefined;
+      return this.b[this.pos++]!;
+    };
+    for (;;) {
+      const c = next();
+      if (c === undefined) return false;
+      if (c === 0x3e) return true;
+      const c2 = next();
+      if (c2 === undefined || !isHex(c) || !isHex(c2)) return false;
+    }
+  }
+
+  /** After "(": balanced parentheses; escapes n r b t f ( ) \\ EOL and octal ≤ 255 (any other escape fails); the end of data fails. */
+  private literalString(): boolean {
+    const b = this.b;
+    for (let depth = 1; this.pos < b.length; ) {
+      const c = b[this.pos++]!;
+      if (c === 0x28) depth++;
+      else if (c === 0x29) {
+        if (--depth === 0) return true;
+      } else if (c === 0x5c) {
+        if (this.pos >= b.length) return false;
+        const e = b[this.pos++]!;
+        if (e === 0x6e || e === 0x72 || e === 0x62 || e === 0x74 || e === 0x66 || e === 0x28 || e === 0x29 || e === 0x5c || e === 0x0a) continue;
+        if (e === 0x0d) {
+          if (this.pos < b.length && b[this.pos] === 0x0a) this.pos++;
+        } else if (e >= 0x30 && e <= 0x37) {
+          let x = e - 0x30;
+          for (let k = 0; k < 2 && this.pos < b.length && b[this.pos]! >= 0x30 && b[this.pos]! <= 0x37; k++) x = x * 8 + (b[this.pos++]! - 0x30);
+          if (x > 255) return false;
+        } else return false;
+      }
+    }
+    return false;
+  }
+
+  /** After "/": regular bytes up to a delimiter or whitespace; "#" must be followed by two hex digits. */
+  private name(): boolean {
+    const b = this.b;
+    while (this.pos < b.length && !isSpace(b[this.pos]!) && !isDelim(b[this.pos]!)) {
+      if (b[this.pos] === 0x23) {
+        if (this.pos + 2 >= b.length || !isHex(b[this.pos + 1]!) || !isHex(b[this.pos + 2]!)) return false;
+        this.pos += 3;
+      } else this.pos++;
+    }
+    return true;
+  }
 }

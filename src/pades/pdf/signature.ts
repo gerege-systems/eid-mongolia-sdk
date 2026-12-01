@@ -15,7 +15,6 @@ export const PLACEHOLDER_BYTES = 2 * MEASURED_MAX_CMS;
 export const SUB_FILTER = "ETSI.CAdES.detached";
 export const REASON_MAX_UNITS = 127;
 const BYTE_RANGE_WIDTH = 40;
-const MAX_DEPTH = 32;
 
 export class PlaceholderOverflowError extends Error {}
 
@@ -82,7 +81,7 @@ export async function prepareSignature(base: Uint8Array, signingTime: Date, sign
   if (!vis) {
     // Үл харагдах (digitorus createVisualSignature, invisible): эхний хуудас.
     let fld = "<<\n  /Type /Annot\n  /Subtype /Widget\n  /Rect [0 0 0 0]\n";
-    page = firstPage(root.key("Pages"), 0);
+    page = nthPage(root.key("Pages"), 1); // Go firstPage = nthPage(…, 1) (walkPages bounds)
     if (page) fld += `  /P ${page.ptr.id} ${page.ptr.gen} R\n`;
     fld += `  /F 132\n  /FT /Sig\n  /T (${fieldName})\n  /V ${sigID} 0 R\n>>`;
     inc.writeObject(fieldID, fld);
@@ -189,22 +188,6 @@ function addWidgetToPage(inc: Incremental, page: Value, widget: number): void {
   }
   b += " /Annots " + arr + " >>";
   inc.writeObject(pgp.id, b, pgp.gen);
-}
-
-function firstPage(v: Value, depth: number): Value | undefined {
-  if (depth > MAX_DEPTH) return undefined;
-  switch (v.key("Type").name()) {
-    case "Page":
-      return v;
-    case "Pages": {
-      const kids = v.key("Kids");
-      for (let i = 0; i < kids.len(); i++) {
-        const p = firstPage(kids.index(i), depth + 1);
-        if (p) return p;
-      }
-    }
-  }
-  return undefined;
 }
 
 /** Go strconv.ParseFloat (header-ийн "1.x"). */

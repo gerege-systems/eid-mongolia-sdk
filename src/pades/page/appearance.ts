@@ -4,6 +4,7 @@
 
 import { latin1 } from "../bytes.js";
 import { Incremental } from "../pdf/incremental.js";
+import { walkPages } from "../pdf/pagetree.js";
 import { PdfError, type Value } from "../pdf/reader.js";
 import { C_MUTED, C_OK, C_TEXT, PageWriter, asciiURL, fontBodies, loadFonts, streamObj } from "./page.js";
 import { qrEncode } from "./qr.js";
@@ -309,31 +310,24 @@ export function pageGeometry(page: Value): { box: number[]; rot: number } {
   return { box, rot };
 }
 
-/** /Pages модны n дэх (1-ээс) /Page (модны дарааллаар, гүн ≤ 32). */
+/** /Pages модны n дэх (1-ээс) /Page (модны дарааллаар, гүн ≤ 32; walkPages-ийн зангилааны хязгаартай). */
 export function nthPage(root: Value, n: number): Value | undefined {
   if (n < 1) return undefined;
-  const walk = (v: Value, depth: number): Value | undefined => {
-    if (depth > MAX_DEPTH) return undefined;
-    switch (v.key("Type").name()) {
-      case "Page":
-        n--;
-        return n === 0 ? v : undefined;
-      case "Pages": {
-        const kids = v.key("Kids");
-        for (let i = 0; i < kids.len(); i++) {
-          const p = walk(kids.index(i), depth + 1);
-          if (p) return p;
-          if (n <= 0) break;
-        }
-      }
-    }
-    return undefined;
-  };
-  return walk(root, 0);
+  let found: Value | undefined;
+  walkPages(root, (p) => {
+    if (--n === 0) found = p;
+    return n > 0;
+  });
+  return found;
 }
 
 /** isVerifyPage-ийн уншиx /Annots-ийн дээд тоо (Go maxVerifyAnnots, PLACEMENT_SPEC §3.7-тэй ижил). */
-const MAX_VERIFY_ANNOTS = 10000;
+export const MAX_VERIFY_ANNOTS = 10000;
+/**
+ * Go core.maxVerifyScanAnnots: the most /Annots entries one verify-page scan reads over all pages (each page at most
+ * MAX_VERIFY_ANNOTS); one more → PdfError (PDF_INVALID).
+ */
+export const MAX_VERIFY_SCAN_ANNOTS = 1 << 17;
 
 /**
  * Go core.DefaultStampPage — `appearance.page` 0 / байхгүй үеийн хуудас (PLACEMENT_SPEC §1a): баримтын (модны
@@ -350,39 +344,41 @@ export function defaultStampPage(doc: Uint8Array, verifyUri: string): { page: nu
  * skips nothing (the last page) — SuggestPlacement on an unsigned document (PLACEMENT_SPEC §6b).
  */
 export function lastNonVerifyPage(pages: Value[], verifyUri: string): number {
+  const scanned = { n: 0 };
   for (let i = pages.length - 1; verifyUri !== "" && i >= 0; i--) {
-    if (!isVerifyPage(pages[i]!, verifyUri)) return i + 1;
+    if (!isVerifyPage(pages[i]!, verifyUri, scanned)) return i + 1;
   }
   return pages.length;
 }
 
-/** Go core.pageList — the /Page objects in /Pages tree order (depth ≤ 32, at most 65 537). */
+/** Go core.pageList — the /Page objects in /Pages tree order (depth ≤ 32, at most 65 537; walkPages). */
 export function pageList(root: Value): Value[] {
   const pages: Value[] = [];
-  const walk = (v: Value, depth: number): void => {
-    if (depth > MAX_DEPTH || pages.length > 1 << 16) return;
-    switch (v.key("Type").name()) {
-      case "Page":
-        pages.push(v);
-        break;
-      case "Pages": {
-        const kids = v.key("Kids");
-        for (let i = 0; i < kids.len(); i++) walk(kids.index(i), depth + 1);
-      }
-    }
-  };
-  walk(root, 0);
+  walkPages(root, (v) => {
+    pages.push(v);
+    return pages.length <= 1 << 16;
+  });
   return pages;
 }
 
-/** Go isVerifyPage — хуудсын /Annots-д verifyUri руу заасан Link байгаа эсэх; уншиж чадахгүй бол false (агуулга). */
-function isVerifyPage(page: Value, verifyUri: string): boolean {
+/**
+ * Go isVerifyPage — хуудсын /Annots-д verifyUri руу заасан Link байгаа эсэх; уншиж чадахгүй бол false (агуулга).
+ * `scanned` — the whole scan's /Annots entries, counted before each entry is read; past MAX_VERIFY_SCAN_ANNOTS → PdfError
+ * (not swallowed).
+ */
+function isVerifyPage(page: Value, verifyUri: string, scanned: { n: number }): boolean {
+  let annots: Value;
   try {
-    const annots = page.key("Annots");
-    if (annots.kind() !== "array") return false;
-    const want = latin1(verifyUri);
-    const m = Math.min(annots.len(), MAX_VERIFY_ANNOTS);
-    for (let i = 0; i < m; i++) {
+    annots = page.key("Annots");
+  } catch {
+    return false; // Go: recover → false
+  }
+  if (annots.kind() !== "array") return false;
+  const want = latin1(verifyUri);
+  const m = Math.min(annots.len(), MAX_VERIFY_ANNOTS);
+  for (let i = 0; i < m; i++) {
+    if (++scanned.n > MAX_VERIFY_SCAN_ANNOTS) throw new PdfError(`verify page scan reads more than ${MAX_VERIFY_SCAN_ANNOTS} annotations`);
+    try {
       const a = annots.index(i);
       if (a.kind() !== "dict" || a.key("Subtype").name() !== "Link") continue;
       const act = a.key("A");
@@ -391,29 +387,20 @@ function isVerifyPage(page: Value, verifyUri: string): boolean {
       if (u.kind() !== "string") continue;
       const got = u.rawString();
       if (got.length === want.length && got.every((b, j) => b === want[j])) return true;
+    } catch {
+      return false; // Go: recover → false (an unreadable entry ends the page's scan)
     }
-  } catch {
-    /* Go: recover → false */
   }
   return false;
 }
 
-/** Баримтын /Pages модны /Page объектын тоо (модыг тоолно, /Count-д итгэхгүй). */
+/** Баримтын /Pages модны /Page объектын тоо (модыг тоолно, /Count-д итгэхгүй; walkPages). */
 export function pageCount(doc: Uint8Array): number {
   const inc = new Incremental(doc);
   let n = 0;
-  const walk = (v: Value, depth: number): void => {
-    if (depth > MAX_DEPTH || n > 1 << 16) return;
-    switch (v.key("Type").name()) {
-      case "Page":
-        n++;
-        break;
-      case "Pages": {
-        const kids = v.key("Kids");
-        for (let i = 0; i < kids.len(); i++) walk(kids.index(i), depth + 1);
-      }
-    }
-  };
-  walk(inc.root().key("Pages"), 0);
+  walkPages(inc.root().key("Pages"), () => {
+    n++;
+    return n <= 1 << 16;
+  });
   return n;
 }
