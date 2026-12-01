@@ -812,7 +812,9 @@ export class Reader {
         if (first === 0) throw new PdfError("missing First");
         // Толгойг нэг л удаа (хэрэгтэй хүртлээ) уншиж индекслэнэ — гишүүн бүрд stream-ийг дахин задалж толгойг эхнээс нь
         // уншвал n гишүүнтэй ObjStm-д O(n × өгөгдөл). Утга нь өмнөх давталттай ижил: эхний таарсан хос, бүхэл биш id/off
-        // → 0, /N эсвэл EOF хүртэл; толгойн алдаа зөвхөн тэр хүртэл олдоогүй гишүүнд.
+        // → 0, /N эсвэл EOF хүртэл; толгойн алдаа зөвхөн тэр хүртэл олдоогүй гишүүнд. First-id-match (uint32) is the Go
+        // library's rule; checkStructure (nesting.ts checkObjStmIds, run before every prepare / suggestPlacement /
+        // complete / validatePdf read) rejects any header where it could pick another pair than the xref index.
         const ix = this.objStmIndex(strm, n);
         const o = ix.lookup(ptr.id);
         if (o !== undefined) {

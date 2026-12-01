@@ -11,7 +11,7 @@
 import { MAX_INPUT_BYTES } from "./pades/limits.js";
 import { inflateRaw } from "./pades/pdf/inflate.js";
 import { Incremental } from "./pades/pdf/incremental.js";
-import type { Value } from "./pades/pdf/reader.js";
+import { walkPages } from "./pades/pdf/pagetree.js";
 
 /** Хувиргагчийн peer багц — `eid-mongolia-convert-assets`-ийн хуулсан asset-уудтай ИЖИЛ хувилбар байх ёстой. */
 export const CONVERTER_PACKAGE = "@matbee/libreoffice-converter";
@@ -403,16 +403,10 @@ function sniff(b: Uint8Array): Kind | null {
 function pageCount(pdf: Uint8Array): number {
   const inc = new Incremental(pdf);
   let n = 0;
-  const walk = (v: Value, depth: number): void => {
-    if (depth > 32 || n > 1 << 16) return;
-    const t = v.key("Type").name();
-    if (t === "Page") n++;
-    else if (t === "Pages") {
-      const kids = v.key("Kids");
-      for (let i = 0; i < kids.len(); i++) walk(kids.index(i), depth + 1);
-    }
-  };
-  walk(inc.root().key("Pages"), 0);
+  walkPages(inc.root().key("Pages"), () => {
+    n++;
+    return n <= 1 << 16;
+  });
   return n;
 }
 

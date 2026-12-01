@@ -528,6 +528,12 @@ class Scanner {
   ops = 0;
   readonly boxes: Box[] = [];
   private readonly fonts = new Map<number, Font>();
+  /**
+   * Inflated content / form streams by object (id gen): a form drawn by many `Do`s, or one stream listed many times in
+   * /Contents, is inflated once per scan — its compressed input can be far larger than its output (which is all
+   * MAX_BYTES charges). Every use still charges its decoded length, so the result is unchanged.
+   */
+  private readonly inflated = new Map<string, Uint8Array>();
 
   constructor(private readonly page: Box) {}
 
@@ -566,13 +572,18 @@ class Scanner {
     const n = v.key("Length").int64();
     const raw = n > 0 ? v.r.bytes.subarray(x.offset, x.offset + n) : EMPTY;
     const left = MAX_BYTES - this.bytes;
-    let b: Uint8Array;
-    if (flate) {
+    const key = flate && v.ptr.id !== 0 ? `${v.ptr.id} ${v.ptr.gen}` : undefined;
+    let b: Uint8Array | undefined = key === undefined ? undefined : this.inflated.get(key);
+    if (b !== undefined) {
+      // A cached decode succeeded with b.length ≤ the earlier left ≥ left: inflating again with limit left + 1 would
+      // give b, or a limit error when b.length > left + 1 — unscannable either way, as below.
+    } else if (flate) {
       try {
         b = zlibInflateStrict(raw, left + 1);
       } catch (e) {
         throw unscannable(e instanceof Error ? e.message : "inflate");
       }
+      if (key !== undefined && b.length <= left) this.inflated.set(key, b);
     } else b = raw.subarray(0, left + 1);
     if (b.length > left) throw unscannable("content bytes");
     this.bytes += b.length;
