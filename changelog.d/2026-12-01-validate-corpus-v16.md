@@ -43,8 +43,9 @@ Reader hardening found while porting (no verdict change): a predictor `/Columns`
 is a `PdfError` (was a `RangeError` treated as out-of-memory, or a buffer sized by the attacker's value); empty xref rows
 share one object, so an xref subsection starting near 2^24 no longer allocates ~0.7 GB.
 
-For CA operators: retire a time-stamping authority certificate with reason superseded (4) or cessationOfOperation (5),
-or let it expire — revoking it with keyCompromise, unspecified or no reason makes every timestamp it issued untrusted.
+CA operators: retire a timestamp-authority certificate by revoking it with reason superseded (4) or
+cessationOfOperation (5); revoking with keyCompromise, unspecified or no reason makes every timestamp it issued
+untrusted.
 
 Where: `src/pades/revocation.ts` (CRL scope, `ocspResponderOK`, `benignTSARevocation`), `src/pades/ltv.ts` (OCSP
 revocationReason / producedAt, `complete`'s responder and CRL rules), `src/pades/validate/evaluate.ts` (TSA revocation,
