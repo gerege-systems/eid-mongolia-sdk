@@ -16,7 +16,8 @@ Same rules and error codes as the Go reference (`eid-mongolia-sdk-go` PRs 80 / 8
   matches, the validator and an index-based viewer take the pair at the xref index — a crafted header could make them
   read different objects. The structure check now rejects (`PDF_INVALID`) an object stream named by the effective xref
   whose header has an integer id < 0, ≥ 2^21 or outside int64, a duplicated id, or an xref entry whose header pair is
-  missing or carries another number. Applies to `prepare`, `suggestPlacement`, `complete`, `sealPdf` and `validatePdf`.
+  missing or carries another number. Applies to `prepare`, `suggestPlacement`, `complete`, `sealPdf` and `validatePdf`;
+  an encrypted document (trailer `/Encrypt`) is not read here — it stays `PDF_ENCRYPTED`.
 - **Stamp placement scan:** a content or form stream listed many times (`/Contents` array, repeated `Do`) is inflated
   once per page scan instead of once per use; the result is unchanged.
 

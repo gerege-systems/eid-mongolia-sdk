@@ -589,8 +589,12 @@ function checkObjStmIds(doc: Uint8Array): void {
     if (isOOM(e)) throw e;
     return;
   }
+  // An encrypted document's object streams are ciphertext to this reader (it does not decrypt; the Go library does and
+  // checks the plaintext header). Every operation rejects such a document as PDF_ENCRYPTED by the same trailer key
+  // (precheck encrypted()), so its headers are not read here.
+  if (r.trailerValue().keys().includes("Encrypt")) return;
   const xr = r.xref;
-  const members = new Map<string, { c: ObjPtr; m: [number, number][] }>();
+  const members =new Map<string, { c: ObjPtr; m: [number, number][] }>();
   for (const e of xr) {
     if (!e.inStream) continue;
     const k = `${e.stream.id} ${e.stream.gen}`;
