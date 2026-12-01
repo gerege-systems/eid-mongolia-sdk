@@ -5,9 +5,18 @@
 // object stream (/Extends). Шифрлэлтийг уншихгүй (Prepare өмнө нь PDF_ENCRYPTED буцаана).
 
 import { fromLatin1 } from "../bytes.js";
-import { zlibInflate } from "./inflate.js";
+import { InflateLimitError, zlibInflate } from "./inflate.js";
 
 export class PdfError extends Error {}
+
+/**
+ * Нэг Reader-ийн ажлын төсөв (MAX_DOC_INFLATE) дууссан — «задрахгүй stream» биш: урьдчилсан шалгалт (nesting.ts
+ * checkObjStmGraph / checkObjStmIds) үүнийг алгасахгүй, StructureError болгоно (Go pdfwork.LimitError, fail-closed).
+ */
+export class WorkLimitError extends PdfError {}
+
+/** PNG predictor-ийн /Columns-ийн дээд утга (Go validate maxStreamColumns = 2^20; checkStructure мөн хязгаарлана). */
+export const MAX_PREDICTOR_COLUMNS = 1 << 20;
 
 /**
  * Санах ой дууссан (V8 RangeError: «Invalid array length», «Array buffer allocation failed» …) эсэх — дуудлагын стек
@@ -386,7 +395,10 @@ interface Xref {
   offset: number;
 }
 
-const ZERO_XREF = (): Xref => ({ ptr: NO_PTR, inStream: false, stream: NO_PTR, offset: 0 });
+// Хоосон мөр: бүх хоосон мөр нэг хөлдөөсөн объектыг хуваалцана (мөрийг газар дээр нь өөрчилдөггүй, солино) — xref
+// table-ийн «16777000 1» хэсгийн эхлэл шиг ганц мөрөөр 2^24 хоосон мөр үүсэхэд объект бүрийн санах ой (~0.7 GB) гарахгүй.
+const ZERO_XREF_ENTRY: Xref = Object.freeze({ ptr: NO_PTR, inStream: false, stream: NO_PTR, offset: 0 });
+const ZERO_XREF = (): Xref => ZERO_XREF_ENTRY;
 const ptrEq = (a: ObjPtr, b: ObjPtr): boolean => a.id === b.id && a.gen === b.gen;
 
 /** digitorus Value: data + түүнийг агуулсан объектын заагч. */
@@ -509,14 +521,24 @@ export class Value {
 
 function applyFilter(r: Reader, data: Uint8Array, name: string, param: Value): Uint8Array {
   if (name !== "FlateDecode") throw new PdfError(`unknown filter ${name}`);
-  if (r.inflateLeft <= 0) throw new PdfError("zlib: баримтын тайлалтын төсөв дууссан");
-  const out = zlibInflate(data, Math.min(MAX_STREAM_INFLATE, r.inflateLeft));
+  if (r.inflateLeft <= 0) throw new WorkLimitError("zlib: баримтын тайлалтын төсөв дууссан");
+  const limit = Math.min(MAX_STREAM_INFLATE, r.inflateLeft);
+  let out: Uint8Array;
+  try {
+    out = zlibInflate(data, limit);
+  } catch (e) {
+    if (e instanceof InflateLimitError && limit < MAX_STREAM_INFLATE) throw new WorkLimitError("zlib: баримтын тайлалтын төсөв дууссан");
+    throw e;
+  }
   r.inflateLeft -= out.length;
   const pred = param.key("Predictor");
   if (pred.kind() === "null") return out;
   if (pred.int64() !== 12) throw new PdfError("unknown predictor");
   // pngUpReader: мөр бүр [2, columns байт]; hist-д нэмнэ (hist[0] ч мөн нэмэгддэг, гаралтад орохгүй).
   const columns = param.key("Columns").int64();
+  // hist нь 1+Columns байт: халдагчийн /Columns-аар хэмжээ тогтоохгүй. Сөрөг утгад Go makeslice panic (→ PDF_INVALID),
+  // энд RangeError (санах ой дууссан мэт дамжих) биш PdfError; 2^20-оос их утгыг checkStructure өмнө нь татгалзсан.
+  if (columns < 0 || columns > MAX_PREDICTOR_COLUMNS) throw new PdfError("predictor /Columns хязгаараас гадуур");
   const row = 1 + columns;
   const hist = new Uint8Array(row);
   const rows = Math.floor(out.length / row);
@@ -783,6 +805,25 @@ export class Reader {
       return v;
     }
     return new Value(this, parent, x);
+  }
+
+  /**
+   * Энгийн (ObjStm-д биш) xref мөрийн объектыг уншихад лексерийн хэрэглэх байт (`N G obj … endobj`-ийн төгсгөл + түүнийг
+   * таних нэг байт); уншигдахгүй / бүртгэлгүй бол undefined. StreamGuard-ийн шууд бус /Length-ийн хэмжээнд (Go
+   * pdfwork measureLength — уншигчийн уншилт).
+   */
+  objectBytes(ref: PRef): number | undefined {
+    if (ref.id >= this.xref.length) return undefined;
+    const xr = this.xref[ref.id]!;
+    if (xr.ptr.id !== ref.id || xr.ptr.gen !== ref.gen || xr.inStream || xr.offset === 0) return undefined;
+    try {
+      const b = new Lexer(this.bytes, xr.offset);
+      if (!(b.readObject() instanceof ObjDef)) return undefined;
+      return Math.min(b.pos, this.bytes.length) - xr.offset + 1;
+    } catch (e) {
+      if (isOOM(e)) throw e;
+      return undefined;
+    }
   }
 
   private objStmIndex(strm: Value, n: number): ObjStmIndex {

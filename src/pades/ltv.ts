@@ -6,7 +6,7 @@ import { equal, toHex } from "./bytes.js";
 import { parseSignedData, verifySignedData } from "./cms.js";
 import { sha1, sha256 } from "./crypto.js";
 import type { Fetcher } from "./fetch.js";
-import { CertificateRevokedError, crlFor, crlListed, freshAt, ocspCertIDMatches, parseCRL } from "./revocation.js";
+import { CertificateRevokedError, crlRevokedIn, crlScopeOf, freshAt, ocspCertIDMatches, ocspResponderOK, parseCRL } from "./revocation.js";
 import { OID, checkSignature, checkSignatureFrom, isTSASigningCert, parseCertificate, verifyChain, verifySignature, type Certificate } from "./x509.js";
 import { ZERO_TIME, fromDate, fromPrecise, isZero, type GoTime } from "./validate/gofmt.js";
 
@@ -96,6 +96,10 @@ export interface OCSPResp {
   nextUpdatePrecise?: PreciseTime;
   /** revoked үед. */
   revokedAt?: PreciseTime;
+  /** revoked үед revocationReason (CRLReason; алга бол 0 = unspecified — x/crypto/ocsp). */
+  revocationReason: number;
+  /** ResponseData.producedAt (delegated responder-ийн хүчинтэй хугацааны шалгалтад — ocspResponderOK). */
+  producedAt: GoTime;
   certificate?: Certificate;
 }
 
@@ -124,7 +128,7 @@ export async function parseOCSP(der: Uint8Array, serial: bigint | undefined, iss
   if (tf[0]?.tag === 0xa0) i++;
   const rid = tf[i++]!;
   if (rid.tag !== 0xa1 && rid.tag !== 0xa2) throw new Error("invalid responder id tag");
-  i++; // producedAt
+  const producedAt = fromPrecise(parsePreciseTime(expect(tf[i++], TAG.GeneralizedTime, "producedAt")));
   const responses = children(expect(tf[i], TAG.SEQUENCE, "responses"));
   let single: Node[] | undefined;
   if (serial !== undefined) {
@@ -160,6 +164,15 @@ export async function parseOCSP(der: Uint8Array, serial: bigint | undefined, iss
   const status = st.tag === 0x80 ? "good" : st.tag === 0xa1 ? "revoked" : st.tag === 0x82 ? "unknown" : undefined;
   if (!status) throw new Error("OCSP certStatus");
   const revokedAt = status === "revoked" ? parsePreciseTime(expect(children(st)[0], TAG.GeneralizedTime, "revocationTime")) : undefined;
+  let revocationReason = 0;
+  if (status === "revoked") {
+    const rr = children(st)[1];
+    if (rr !== undefined) {
+      const v = expect(children(expect(rr, 0xa0, "revocationReason"))[0], TAG.ENUMERATED, "CRLReason").value;
+      if (v.length === 0 || v.length > 8) throw new Error("OCSP revocationReason");
+      revocationReason = Number(intValue(v));
+    }
+  }
   const thisUpdate = parsePreciseTime(expect(single[2], TAG.GeneralizedTime, "thisUpdate"));
   let nextUpdatePrecise: PreciseTime | undefined;
   for (const x of single.slice(3)) {
@@ -171,7 +184,17 @@ export async function parseOCSP(der: Uint8Array, serial: bigint | undefined, iss
       }
     }
   }
-  return { status, serial: intValue(expect(cid[3], TAG.INTEGER, "serial").value), thisUpdate, nextUpdate: nextUpdatePrecise?.date, nextUpdatePrecise, revokedAt, certificate };
+  return {
+    status,
+    serial: intValue(expect(cid[3], TAG.INTEGER, "serial").value),
+    thisUpdate,
+    nextUpdate: nextUpdatePrecise?.date,
+    nextUpdatePrecise,
+    revokedAt,
+    revocationReason,
+    producedAt,
+    certificate,
+  };
 }
 
 /** a, b нь ижил гэрчилгээ (байт-ижил) эсвэл ижил subject + түлхүүр (дахин олгосон ижил CA). */
@@ -207,11 +230,6 @@ async function ocspSignedBy(der: Uint8Array, k: Certificate): Promise<boolean> {
   return verifySignature(k, basic[1]!, basic[0]!.raw, basic[2]!.value.subarray(1));
 }
 
-function responderOK(resp: OCSPResp, issuer: Certificate): boolean {
-  if (!resp.certificate || equal(resp.certificate.raw, issuer.raw)) return true;
-  return resp.certificate.extKeyUsage.includes(OID.kpOCSPSigning);
-}
-
 class NotFresh extends Error {}
 
 /** OCSP SingleResponse-ийн thisUpdate/nextUpdate-ийг freshAt-д (тэг nextUpdate — байхгүй). */
@@ -226,7 +244,9 @@ export function ocspFreshAt(resp: OCSPResp, at: GoTime, now: GoTime): boolean {
 async function fetchOCSP(f: Fetcher, url: string, c: Certificate, issuer: Certificate, now: Date, fresh: PreciseTime | undefined): Promise<[Uint8Array, OCSPResp]> {
   const der = await f.do("POST", url, "application/ocsp-request", await ocspRequest(c, issuer));
   const resp = await parseOCSPForCert(der, c, issuer);
-  if (!responderOK(resp, issuer)) throw new Error("OCSP responder-ийн EKU OCSPSigning биш");
+  // Go responderOK = validate.OCSPResponderOK: олгогч өөрөө, эсвэл олгогчийн delegated responder (OCSPSigning, nocheck,
+  // producedAt-д хүчинтэй).
+  if (!(await ocspResponderOK(resp, issuer))) throw new Error("OCSP responder-ийн EKU OCSPSigning биш");
   if (!(await ocspCertIDMatches(der, c, issuer))) throw new Error("OCSP CertID энэ гэрчилгээ/олгогчийнх биш");
   if (resp.status === "revoked") throw new CertificateRevokedError();
   const n = fromDate(now);
@@ -236,15 +256,17 @@ async function fetchOCSP(f: Fetcher, url: string, c: Certificate, issuer: Certif
 }
 
 /**
- * Go crlCovers: der нь c-ийн олгогчийн (нэр/AKI, гарын үсэг шалгасан) CRL, nextUpdate-тэй, одоо шинэлэг (freshAt), c-г
- * агуулаагүй. c жагсаалтад байвал CertificateRevokedError.
+ * Go crlCovers: der нь c-ийн олгогчийн (нэр/AKI, гарын үсэг шалгасан), хүрээ нь c-г бүрэн агуулсан (crlScopeOf) CRL,
+ * nextUpdate-тэй, одоо шинэлэг (freshAt), c-г агуулаагүй. c жагсаалтад байвал (delta / onlySomeReasons CRL-д ч)
+ * CertificateRevokedError.
  */
 async function crlCovers(der: Uint8Array, c: Certificate, issuer: Certificate, now: Date): Promise<boolean> {
   const crl = parseCRL(der);
-  if (!crl || !(await crlFor(crl, c, issuer))) return false;
-  if (crlListed(crl, c)) throw new CertificateRevokedError();
+  if (!crl) return false;
+  const scope = await crlScopeOf(crl, c, issuer);
+  if (crlRevokedIn(crl, c, scope)) throw new CertificateRevokedError();
   const n = fromDate(now);
-  return !isZero(crl.nextUpdate) && freshAt(crl.thisUpdate, crl.nextUpdate, n, n);
+  return scope === "complete" && !isZero(crl.nextUpdate) && freshAt(crl.thisUpdate, crl.nextUpdate, n, n);
 }
 
 export interface DSSMaterial {

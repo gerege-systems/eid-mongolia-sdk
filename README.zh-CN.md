@@ -950,7 +950,7 @@ try {
   证书链（国家 01 → 02/03 → 04/05）、KU/EKU、有效期（按时间戳的时间）、RFC 3161 令牌、签名之后的 revision
   （除 eID 的签名/LTV 之外的任何改动 → `modified_after_signing`）、可见签名（APPEARANCE_SPEC §5）、`ltv`、
   `certificate_level`（qcStatements：QUALIFIED/QSCD，否则 ADVANCED）。
-- 吊销（针对由 eID 的 04/05 签发的证书）：在线——AIA OCSP，否则 CDP CRL（`fetch` + AbortSignal；在浏览器中
+- 吊销（针对由 eID 的 04/05 签发的证书）：在线——AIA OCSP（`unknown` 应答视为无应答），否则 CDP CRL（`fetch` + AbortSignal；在浏览器中
   `http://ocsp.|crl.eidmongolia.mn` → https，CORS `*`）；无响应或 `offline: true` 时使用文档的 DSS。两者都没有 →
   `revocation_unavailable`。网络上只会发送证书序列号（OCSP 请求）。
 - 吊销证据规则（0.21.0，与 Go v0.7.2 相同，golden validate v4）：OCSP 必须针对**该**证书（CertID =
@@ -959,11 +959,25 @@ try {
   thisUpdate…nextUpdate 覆盖检查时间（检查时间 = 受信任时间戳的时间，否则为 `time`/当前时间）。
   否则不予采信 → `revocation_unavailable`。由颁发者签名的“revoked”（OCSP 或 CRL，在线或 DSS）
   始终压过“good”。**此前为 `valid` 的部分文档现在会变为 `indeterminate` 或 `invalid`。**
+- CRL 范围、OCSP 响应者、TSA（validate 语料 v16，Go v0.33.0）：CRL 必须覆盖该证书（RFC 5280 §6.3.3）——颁发者具有
+  `cRLSign`；Issuing Distribution Point 的 `onlyContainsUserCerts`/`onlyContainsCACerts` 与证书类型一致，distributionPoint
+  名称与证书的 CDP 匹配；间接 CRL 以及未知的关键（CRL 或条目）扩展 → 不予采信；delta CRL、`onlySomeReasons` 以及证书 CDP
+  中按 reasons 限定的分发点 → 只作为“revoked”证据，绝不作为“good”。OCSP 应答由颁发者本身或其委托响应者签名：由该 CA 签发、
+  具有 `id-kp-OCSPSigning` 与 `id-pkix-ocsp-nocheck`（比 RFC 6960 更严格：不使用没有 nocheck 的响应者；无其他证据时结果为
+  `revocation_unavailable`），并在应答的 producedAt 时有效。时间戳的 TSA 证书按相同来源检查（在线 → DSS，按 genTime，任意
+  颁发者）：在 genTime **之后**以 `affiliationChanged`/`superseded`/`cessationOfOperation` 吊销 → 时间戳仍受信任（RFC 3161
+  §4——退役的 TSA）；在 genTime 当时/之前，或 `keyCompromise`/`cACompromise`/unspecified/无原因 → 不受信任
+  （`timestamp_invalid`，按当前时间检查）；无法确定 → `revocation_unavailable`。`/Length`、`/Filter` 或 `/DecodeParms`
+  指向 object stream 内对象、`/Filter`/`/DecodeParms` 含间接引用、使用解码 predictor，或间接 `/Length` 对象大于 4 KiB 的
+  DSS stream 不予读取（视为无证据）；`prepare` 将此类印章外观 stream 视为不可读（`PDF_INVALID`）。
 - 不受信任的 PDF：在解析之前，数组/字典嵌套 > 256 → `PDF_INVALID`（`prepare` 同样；`complete`——
   `STATE_INVALID`）。这只是一层防护——请限制大小（≤ 10 MiB）和时间。
 - **加固限制（validate 语料 v14）。** 解析之前：xref 段 ≤ 128（trailer + xref stream），xref stream 的 `/W` 每项 0…8 字节且总和大于 0，
   `/Index` 的 start + count ≤ 2^21，所有 xref stream 的行数合计 ≤ 2^21，xref/object stream 仅允许单个过滤器，解压后的
-  xref + object stream 合计 ≤ 32 MiB，object stream 成员查找工作量（头部对数 × 解压长度之和）≤ 1 GiB → 否则 `PDF_INVALID`。
+  xref + object stream 合计 ≤ 32 MiB，object stream 成员查找工作量——自语料 v16 起：Σ 对数² ≤ 2^25、Σ（到达每个成员需解压的
+  字节 + 32 × 压缩字节）≤ 2^33、Σ 对数 × max(解压长度, 压缩长度) ≤ 2^30（单个 object stream ≤ 5 792 个成员），xref 引用的
+  `/Type /ObjStm` stream 不得带 `/Extends`；任何 stream 的 `/DecodeParms` `/Columns` 须为直接整数 1…2^20（xref stream
+  1…64），`/Predictor`、`/Columns` 及 `/DecodeParms` 数组元素中不得有引用 → 否则 `PDF_INVALID`。
   每个签名：CMS（以及时间戳令牌）中 ≤ 32 个证书，RSA 模数 ≤ 8192 位，指数 ≤ 2^32−1，证书/TSTInfo 序列号 ≤ 160 位 → 否则
   `malformed_signature`（时间戳 → `timestamp_invalid`）。DSS：每个数组 ≤ 64 项，每项 ≤ 1 MiB，解码合计 ≤ 8 MiB，同一数组中
   重复引用的 stream 只读一次；每个 OCSP/CRL 在一次验证中只解析和验证一次。SignerInfo 的 SHA-1/MD5 签名算法（如
@@ -971,7 +985,7 @@ try {
   （shadow attack）→ `modified_after_signing`；后续签名只有其自身完整性成立时才算“仅签名扩展”（不将其印章的 `/Name` 与
   证书名称比较——eID 桌面客户端在此写入西里尔文的门户姓名，`signerName` 也可设为任意名称；`signer_name` 始终来自证书）；
   签名后被修改的文档永远不会报告 `platform_attested`。
-  与 Go `pades.ValidatePDF` 相同（golden validate v15）。仅 TS：长度超过 128 字节或某一弧超过 63 位的 OID 视为解析错误（此前为
+  与 Go `pades.ValidatePDF` 相同（golden validate v16）。仅 TS：长度超过 128 字节或某一弧超过 63 位的 OID 视为解析错误（此前为
   二次复杂度）；证书/CRL/OCSP 的 RSA-PSS 签名要求 SHA-256/384/512、相同的 MGF1 哈希且 salt = 哈希长度（与 Go `crypto/x509`
   相同）；PDF 读取器对 object stream 只建立一次索引，`/Prev` 链上限 128 段，xref stream 行数上限 max(`/Size`, 2^21)，每个文档
   解压上限 256 MiB。提取阶段的所有错误均为 `PDF_INVALID`；内存耗尽的 `RangeError` 会继续抛出，绝不作为结果返回。

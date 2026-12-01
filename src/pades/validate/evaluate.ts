@@ -5,12 +5,24 @@
 import { TAG, children, expect, intValue, oidString, parseOne, parsePreciseTime, readNode } from "../asn1.js";
 import { equal, toHex } from "../bytes.js";
 import { ocspFreshAt, parseOCSP, parseOCSPFrom, sameCertKey, ocspRequest, type OCSPResp } from "../ltv.js";
-import { SHA1_SIG, crlFor, crlListed, freshAt, ocspCertIDMatches, parseCRL, type ParsedCRL } from "../revocation.js";
+import {
+  benignReason,
+  benignTSARevocation,
+  checkSigFrom,
+  crlRevokedIn,
+  crlScopeOf,
+  freshAt,
+  ocspCertIDMatches,
+  ocspResponderOK,
+  parseCRL,
+  type CRLScope,
+  type ParsedCRL,
+} from "../revocation.js";
 import type { Fetcher } from "../fetch.js";
 import { isOOM } from "../pdf/reader.js";
-import { OID, isTSASigningCert, parseCertificate, verifySignature, type Certificate } from "../x509.js";
+import { OID, isTSASigningCert, parseCertificate, type Certificate } from "../x509.js";
 import type { RawDSS, RawSignature, RawTimestamp } from "./extract.js";
-import { addMs, after, before, commonName, formatTime, fromDate, fromPrecise, hexSerial, isZero, nameString, subjectNames, subjectSerialNumber, type GoTime } from "./gofmt.js";
+import { ZERO_TIME, addMs, after, before, commonName, formatTime, fromDate, fromPrecise, hexSerial, isZero, nameString, subjectNames, subjectSerialNumber, type GoTime } from "./gofmt.js";
 
 export type Indication = "valid" | "invalid" | "indeterminate";
 
@@ -97,11 +109,32 @@ export interface PdfReport {
   signatures: SignatureReport[];
 }
 
-/** Цуцлалтын эх сурвалж (CA Store-ийн оронд): eID олгогчийн гаргасан гэрчилгээний төлөв. */
+/**
+ * Цуцлалтын эх сурвалж (CA Store-ийн оронд): eID олгогчийн гаргасан гэрчилгээний төлөв. reason — цуцалсан бол CRLReason
+ * (RFC 5280 §5.3.1; OCSP revocationReason / CRL reasonCode, алга бол 0 = unspecified); TSA-ийн цагийн тэмдэгт
+ * (benignTSARevocation). Go validate.CertStatus.
+ */
 export interface CertStatus {
   issued: boolean;
   revoked: boolean;
   revokedAt?: GoTime;
+  reason?: number;
+}
+
+/**
+ * Go CertStatus.AddRevocation — нэг гэрчилгээний цуцалсан нотолгоог нэгтгэнэ (DSS, онлайн): revokedAt = хамгийн эрт;
+ * reason — бүх нотолгоо benign бол тэдгээрийн нэг (эхнийх), эс бөгөөс эхний benign бус шалтгаан (fail-closed).
+ */
+export function addRevocation(s: CertStatus, at: GoTime, reason: number): void {
+  if (!s.revoked) {
+    s.issued = true;
+    s.revoked = true;
+    s.revokedAt = at;
+    s.reason = reason;
+    return;
+  }
+  if (before(at, s.revokedAt!)) s.revokedAt = at;
+  if (benignReason(s.reason ?? 0) && !benignReason(reason)) s.reason = reason;
 }
 
 /**
@@ -122,17 +155,8 @@ export interface EvalConfig {
 
 // ── гинж (Go crypto/x509 Verify) ──
 
-/** Go Certificate.CheckSignatureFrom (SHA-1/MD5 татгалзана). */
-export async function checkSigFrom(c: Certificate, parent: Certificate): Promise<boolean> {
-  if ((parent.version === 3 && !parent.basicConstraintsValid) || (parent.basicConstraintsValid && !parent.isCA)) return false;
-  if (parent.keyUsage !== 0 && !(parent.keyUsage & (1 << 5))) return false;
-  if (SHA1_SIG.has(oidString(children(c.sigAlg)[0]!.value))) return false;
-  try {
-    return await verifySignature(parent, c.sigAlg, c.tbs, c.signature);
-  } catch {
-    return false;
-  }
-}
+/** Go Certificate.CheckSignatureFrom (SHA-1/MD5 татгалзана) — revocation.ts-д (delegated OCSP responder-т мөн). */
+export { checkSigFrom };
 
 const HANDLED_CRITICAL = new Set([
   "2.5.29.15",
@@ -375,10 +399,24 @@ export class Evaluator {
     let at = this.cfg.now;
     let signingTime: GoTime | undefined;
     let tsChain: Certificate[] | undefined;
+    let tsaUnknown = false;
     if (r.timestamp) {
       const ts = await this.evaluateTimestamp(r.timestamp);
       tsChain = ts.chain;
       s.timestamp = ts.info;
+      if (ts.ok) {
+        // TSA-ийн гэрчилгээний цуцлалт — гарын үсэг зурагчийнхтай ижил эх сурвалж (DSS / онлайн), токены цагаар (Go).
+        switch (await this.tsaRevocation(ts.chain!, r.timestamp.time)) {
+          case "revoked":
+            // genTime-д / өмнө, эсвэл түлхүүр алдагдсан байж болох шалтгаанаар цуцлагдсан: тэр түлхүүр дурын genTime
+            // бичиж чадна → цагийн тэмдэгт итгэхгүй.
+            ts.info.trusted = false;
+            ts.ok = false;
+            break;
+          case "unknown":
+            tsaUnknown = true;
+        }
+      }
       if (ts.ok) {
         signingTime = r.timestamp.time;
         s.signing_time = formatTime(signingTime);
@@ -404,6 +442,8 @@ export class Evaluator {
     } else if (info.revocation.status === "unknown" && trusted) {
       s.problems.push(PROBLEMS.revocationUnknown);
     }
+    // TSA-ийн цуцлалт тогтоогдоогүй — гарын үсэг зурагчийнхтай адил «хүчинтэй» гэж хэлэхгүй (цагийн тэмдгийг ашигласан ч).
+    if (tsaUnknown && !s.problems.includes(PROBLEMS.revocationUnknown)) s.problems.push(PROBLEMS.revocationUnknown);
     // Баримт гарын үсгийн дараа (гарын үсгээс өөрөөр) өөрчлөгдсөн бол /Name-ийг платформын баталсан гэж харуулахгүй (Go).
     if (trusted && info.issued_by_eid && info.usage === "document_signer" && !s.problems.includes(PROBLEMS.revoked) && (r.coversWhole || r.laterSignaturesOnly)) {
       s.signer_name = r.signerName;
@@ -411,7 +451,7 @@ export class Evaluator {
     }
     if (cades && r.signingTimeAttr && info.issued_by_eid) s.problems.push(PROBLEMS.malformed);
     if (!r.coversWhole && !r.laterSignaturesOnly) s.problems.push(PROBLEMS.modifiedAfter);
-    if (trusted) s.ltv = await ltvCoverage(r.dss, at, this.cfg.now, [chain!, tsChain ?? []]);
+    if (trusted) s.ltv = await ltvCoverage(r.dss, at, this.cfg.now, chain!, tsChain ?? []);
     if (cades) {
       s.signature_level = signingTime && s.ltv?.complete ? "PAdES-BASELINE-LT" : signingTime ? "PAdES-BASELINE-T" : "PAdES-BASELINE-B";
     }
@@ -421,6 +461,26 @@ export class Evaluator {
 
   /** certInfo-ийн сүүлийн revoked_at (GoTime — нарийвчлалтай харьцуулахад). */
   private lastRevokedAt?: GoTime;
+
+  /**
+   * Go Validator.tsaRevocation — TSA-ийн гэрчилгээний (chain[0], олгогч chain[1]) цуцлалт at (токены genTime) цагт. Эх
+   * сурвалж нь гарын үсэг зурагчийнхтай ижил (онлайн OCSP/CRL → баримтын DSS), гэхдээ олгогч нь eID-ийн 04/05 байх
+   * шаардлагагүй — нотолгоо нь гинжийн олгогчийнх. genTime-аас хойш affiliationChanged / superseded /
+   * cessationOfOperation-оор цуцлагдсан (benignTSARevocation) бол "good".
+   */
+  private async tsaRevocation(chain: Certificate[], at: GoTime): Promise<"good" | "revoked" | "unknown"> {
+    if (chain.length < 2 || !this.cfg.status) return "unknown";
+    let st: CertStatus;
+    try {
+      st = await this.cfg.status.certStatus(chain[0]!, chain[1]!, at);
+    } catch (e) {
+      if (isOOM(e)) throw e;
+      return "unknown";
+    }
+    if (!st.issued) return "unknown";
+    if (st.revoked && !benignTSARevocation(st.revokedAt!, st.reason ?? 0, at)) return "revoked";
+    return "good";
+  }
 }
 
 export function indication(problems: string[]): Indication {
@@ -506,8 +566,6 @@ function usageOf(c: Certificate): CertInfo["usage"] {
 
 // ── LTV (ltv.go) ──
 
-const OID_OCSP_NOCHECK = "1.3.6.1.5.5.7.48.1.5";
-
 /**
  * DSS-ийн OCSP/CRL-ийг нэг шалгалтад нэг удаа задалж, (нотолгоо, гэрчилгээ, олгогч) бүрийн гарын үсгийн шалгалтыг нэг удаа
  * хийх кэш (Go RawDSS.CRL / CRLMatches / ocspPlain, dssStatus.ocsp): нэг шалгалтын бүх гарын үсэг ижил RawDSS объектыг
@@ -515,7 +573,7 @@ const OID_OCSP_NOCHECK = "1.3.6.1.5.5.7.48.1.5";
  */
 interface DSSCache {
   crls?: (ParsedCRL | undefined)[];
-  crlFor: Map<string, boolean>;
+  scope: Map<string, CRLScope>;
   ocspPlain: Map<string, OCSPResp | null>;
   ocspFor: Map<string, OCSPResp | null>;
 }
@@ -526,7 +584,7 @@ const certKeys = new WeakMap<Certificate, string>();
 function dssCache(dss: RawDSS): DSSCache {
   let c = dssCaches.get(dss);
   if (!c) {
-    c = { crlFor: new Map(), ocspPlain: new Map(), ocspFor: new Map() };
+    c = { scope: new Map(), ocspPlain: new Map(), ocspFor: new Map() };
     dssCaches.set(dss, c);
   }
   return c;
@@ -548,17 +606,17 @@ function dssCRL(dss: RawDSS, i: number): ParsedCRL | undefined {
   return c.crls[i];
 }
 
-/** crlFor(CRL(i), cert, issuer) нэг удаа; задрахгүй бол false. */
-async function dssCRLMatches(dss: RawDSS, i: number, cert: Certificate, issuer: Certificate): Promise<boolean> {
+/** Go RawDSS.CRLScope — crlScopeOf(CRL(i), cert, issuer) нэг удаа; задрахгүй бол "out". */
+async function dssCRLScope(dss: RawDSS, i: number, cert: Certificate, issuer: Certificate): Promise<CRLScope> {
   const crl = dssCRL(dss, i);
-  if (!crl) return false;
+  if (!crl) return "out";
   const c = dssCache(dss);
   const k = `${i}|${certKey(cert)}|${certKey(issuer)}`;
-  const hit = c.crlFor.get(k);
+  const hit = c.scope.get(k);
   if (hit !== undefined) return hit;
-  const ok = await crlFor(crl, cert, issuer);
-  c.crlFor.set(k, ok);
-  return ok;
+  const sc = await crlScopeOf(crl, cert, issuer);
+  c.scope.set(k, sc);
+  return sc;
 }
 
 /** parseOCSP(OCSPs[i], serial, issuer) нэг удаа; алдаа бол null. */
@@ -580,40 +638,47 @@ async function dssOCSPPlain(dss: RawDSS, i: number, cert: Certificate, issuer: C
 
 /**
  * Go ltvCoverage — гинжийн (leaf → root) ба TSA гинжийн root-оос бусад гэрчилгээ бүрд DSS-д олгогчийн (эсвэл delegated
- * nocheck responder-ийн) зурсан, CertID таарсан, `good`, at-д шинэлэг (freshAt) OCSP эсвэл олгогчийн, шинэлэг, тэр
- * гэрчилгээг агуулаагүй CRL. now — шалгагчийн одоо (ирээдүйн thisUpdate-ийг татгалзана).
+ * responder-ийн — ocspResponderOK) зурсан, CertID таарсан, `good`, at-д шинэлэг (freshAt) OCSP эсвэл олгогчийн, хүрээ нь
+ * тэр гэрчилгээг бүрэн агуулсан, шинэлэг, тэр гэрчилгээг агуулаагүй CRL. now — шалгагчийн одоо (ирээдүйн thisUpdate-ийг
+ * татгалзана). TSA-ийн гинжийн эхний гэрчилгээнд (tsChain[0]) at-аас хойш түлхүүр алдагдаагүй шалтгаантай цуцалсан нотолгоо
+ * (benignTSARevocation) мөн хамралт: тэр нь at-д цуцлагдаагүйг батална (tsaRevocation-тэй ижил дүрэм).
  */
-async function ltvCoverage(dss: RawDSS | undefined, at: GoTime, now: GoTime, chains: Certificate[][]): Promise<LTVInfo> {
+async function ltvCoverage(dss: RawDSS | undefined, at: GoTime, now: GoTime, chain: Certificate[], tsChain: Certificate[]): Promise<LTVInfo> {
   const out: LTVInfo = { complete: false, missing: [] };
   const seen = new Set<string>();
-  for (const chain of chains) {
-    for (let i = 0; i + 1 < chain.length; i++) {
-      const cert = chain[i]!;
-      const issuer = chain[i + 1]!;
+  for (const [ci, ch] of [chain, tsChain].entries()) {
+    for (let i = 0; i + 1 < ch.length; i++) {
+      const cert = ch[i]!;
+      const issuer = ch[i + 1]!;
       const k = certKey(cert);
       if (seen.has(k)) continue;
       seen.add(k);
-      if (!dss || !(await covered(dss, cert, issuer, at, now))) out.missing.push(commonName(cert.rawSubject));
+      if (!dss || !(await covered(dss, cert, issuer, at, now, ci === 1 && i === 0))) out.missing.push(commonName(cert.rawSubject));
     }
   }
   out.complete = out.missing.length === 0 && seen.size > 0;
   return out;
 }
 
-async function covered(dss: RawDSS, cert: Certificate, issuer: Certificate, at: GoTime, now: GoTime): Promise<boolean> {
+async function covered(dss: RawDSS, cert: Certificate, issuer: Certificate, at: GoTime, now: GoTime, tsa: boolean): Promise<boolean> {
   for (let i = 0; i < dss.ocsps.length; i++) {
     const resp = await dssOCSPPlain(dss, i, cert, issuer);
     if (!resp) continue;
     const der = dss.ocsps[i]!;
-    if (resp.status !== "good" || !(await ocspCertIDMatches(der, cert, issuer))) continue;
-    if (resp.certificate && !equal(resp.certificate.raw, issuer.raw) && !resp.certificate.extensions.some((e) => e.oid === OID_OCSP_NOCHECK)) continue;
+    if (!(await ocspCertIDMatches(der, cert, issuer))) continue;
+    const benign = tsa && resp.status === "revoked" && benignTSARevocation(fromPrecise(resp.revokedAt!), resp.revocationReason, at);
+    if (resp.status !== "good" && !benign) continue;
+    // Delegated responder: олгогчийн гаргасан, OCSPSigning, nocheck, producedAt-д хүчинтэй (ocspResponderOK).
+    if (!(await ocspResponderOK(resp, issuer))) continue;
     if (ocspFreshAt(resp, at, now)) return true;
   }
   for (let i = 0; i < dss.crls.length; i++) {
-    if (!(await dssCRLMatches(dss, i, cert, issuer))) continue;
+    // Зөвхөн хүрээ нь энэ гэрчилгээг бүрэн агуулсан CRL (delta / onlySomeReasons «good» биш).
+    if ((await dssCRLScope(dss, i, cert, issuer)) !== "complete") continue;
     const crl = dssCRL(dss, i)!;
     if (!freshAt(crl.thisUpdate, crl.nextUpdate, at, now)) continue;
-    if (crlListed(crl, cert)) continue;
+    const rv = crlRevokedIn(crl, cert, "complete");
+    if (rv && !(tsa && benignTSARevocation(rv.time, rv.reason, at))) continue;
     return true;
   }
   return false;
@@ -621,12 +686,10 @@ async function covered(dss: RawDSS, cert: Certificate, issuer: Certificate, at: 
 
 // ── цуцлалтын эх сурвалж ──
 
-function responderOK(resp: OCSPResp, issuer: Certificate): boolean {
-  if (!resp.certificate || equal(resp.certificate.raw, issuer.raw)) return true;
-  return resp.certificate.extKeyUsage.includes(OID.kpOCSPSigning);
-}
-
-/** Go ocspFor — der нь cert-ийн (CertID = issuer + serial) хариу, олгогч эсвэл түүний OCSPSigning responder зурсан. */
+/**
+ * Go ocspFor — der нь cert-ийн (CertID = issuer + serial) хариу, олгогч эсвэл түүний delegated responder (OCSPSigning,
+ * nocheck, producedAt-д хүчинтэй — ocspResponderOK) зурсан.
+ */
 async function ocspFor(der: Uint8Array, cert: Certificate, issuer: Certificate): Promise<OCSPResp | undefined> {
   let resp: OCSPResp;
   try {
@@ -634,14 +697,15 @@ async function ocspFor(der: Uint8Array, cert: Certificate, issuer: Certificate):
   } catch {
     return undefined;
   }
-  if (resp.serial !== intValue(cert.serial) || !(await ocspCertIDMatches(der, cert, issuer)) || !responderOK(resp, issuer)) return undefined;
+  if (resp.serial !== intValue(cert.serial) || !(await ocspCertIDMatches(der, cert, issuer)) || !(await ocspResponderOK(resp, issuer))) return undefined;
   return resp;
 }
 
 /**
  * Go dssStatus: баримтын DSS-ийн OCSP/CRL-ээс. Нотолгоо нь ЭНЭ гэрчилгээ + түүний гинжийн олгогчийнх байх ёстой (OCSP
- * CertID, CRL нэр/AKI/гарын үсэг). Цуцалсан нотолгоо аль нэг нь байвал revoked (шинэлэг эсэхээс үл хамааран, хамгийн
- * эрт цаг — «good»-ийг давна); үгүй бол at-д шинэлэг good нотолгоо байвал good; эс бөгөөс issued=false (unknown).
+ * CertID, CRL нэр/AKI/гарын үсэг/хүрээ). Цуцалсан нотолгоо аль нэг нь байвал revoked (шинэлэг эсэхээс үл хамааран,
+ * addRevocation-аар нэгтгэнэ — «good»-ийг давна); үгүй бол at-д шинэлэг good нотолгоо (OCSP эсвэл бүрэн CRL) байвал good;
+ * эс бөгөөс issued=false (unknown).
  */
 export class DSSStatus implements StatusSource {
   constructor(
@@ -650,10 +714,7 @@ export class DSSStatus implements StatusSource {
   ) {}
 
   async certStatus(cert: Certificate, issuer: Certificate, at: GoTime): Promise<CertStatus> {
-    let revoked: GoTime | undefined;
-    const markRevoked = (t: GoTime): void => {
-      if (!revoked || before(t, revoked)) revoked = t;
-    };
+    const st: CertStatus = { issued: false, revoked: false };
     let good = false;
     const dss = this.dss;
     if (!dss) return { issued: false, revoked: false };
@@ -666,17 +727,19 @@ export class DSSStatus implements StatusSource {
         cache.ocspFor.set(k, resp);
       }
       if (!resp) continue;
-      if (resp.status === "revoked") markRevoked(fromPrecise(resp.revokedAt!));
+      if (resp.status === "revoked") addRevocation(st, fromPrecise(resp.revokedAt!), resp.revocationReason);
       else if (resp.status === "good") good ||= ocspFreshAt(resp, at, this.now);
     }
     for (let i = 0; i < dss.crls.length; i++) {
-      if (!(await dssCRLMatches(dss, i, cert, issuer))) continue;
+      // Хүрээ (crlScopeOf): бүрэн CRL — revoked эсвэл good; delta / onlySomeReasons — зөвхөн revoked.
+      const scope = await dssCRLScope(dss, i, cert, issuer);
+      if (scope === "out") continue;
       const crl = dssCRL(dss, i)!;
-      const t = crlListed(crl, cert);
-      if (t) markRevoked(t);
-      else good ||= freshAt(crl.thisUpdate, crl.nextUpdate, at, this.now);
+      const rv = crlRevokedIn(crl, cert, scope);
+      if (rv) addRevocation(st, rv.time, rv.reason);
+      else if (scope === "complete") good ||= freshAt(crl.thisUpdate, crl.nextUpdate, at, this.now);
     }
-    if (revoked) return { issued: true, revoked: true, revokedAt: revoked };
+    if (st.revoked) return st;
     if (good) return { issued: true, revoked: false };
     return { issued: false, revoked: false };
   }
@@ -686,7 +749,9 @@ const ONLINE_OCSP_MAX = 16 << 10;
 
 /**
  * Go onlineStatus: AIA OCSP, эс бөгөөс CDP CRL (одоогийн төлөв, now-д шинэлэг); хариугүй бол fallback (DSS). Онлайн
- * «good» байсан ч fallback-д олгогчийн гарын үсэгтэй цуцалсан нотолгоо байвал revoked (цуцлалт буцахгүй).
+ * «good» байсан ч fallback-д олгогчийн гарын үсэгтэй цуцалсан нотолгоо байвал revoked (цуцлалт буцахгүй). Онлайн
+ * «revoked» нь түлхүүр алдагдаагүй шалтгаантай бол DSS-ийн цуцалсан нотолгоог мөн нэгтгэнэ (DSS-д keyCompromise байвал
+ * TSA-ийн цагийн тэмдэгт итгэхгүй — benignTSARevocation). OCSP `unknown` — хариугүйтэй адил.
  */
 export class OnlineStatus implements StatusSource {
   private readonly cache = new Map<string, CertStatus>();
@@ -702,9 +767,11 @@ export class OnlineStatus implements StatusSource {
     const hit = this.cache.get(key);
     if (hit) return hit;
     let st = (await this.ocsp(cert, issuer)) ?? (await this.crl(cert, issuer));
-    if (this.fallback && (!st || !st.revoked)) {
+    if (this.fallback && (!st || !st.revoked || benignTSARevocation(st.revokedAt!, st.reason ?? 0, ZERO_TIME))) {
       const fst = await this.fallback.certStatus(cert, issuer, at);
-      if (!st || fst.revoked) st = fst;
+      if (!st) st = fst;
+      else if (fst.revoked && st.revoked) addRevocation(st, fst.revokedAt!, fst.reason ?? 0);
+      else if (fst.revoked) st = fst;
     }
     st ??= { issued: false, revoked: false };
     this.cache.set(key, st);
@@ -731,10 +798,10 @@ export class OnlineStatus implements StatusSource {
       if (!resp) continue;
       const rc = resp.certificate;
       if (rc && !sameCertKey(rc, issuer) && !validAt(rc, now)) continue;
-      if (resp.status === "revoked") return { issued: true, revoked: true, revokedAt: fromPrecise(resp.revokedAt!) };
+      if (resp.status === "revoked") return { issued: true, revoked: true, revokedAt: fromPrecise(resp.revokedAt!), reason: resp.revocationReason };
       if (!ocspFreshAt(resp, now, now)) continue;
       if (resp.status === "good") return { issued: true, revoked: false };
-      return { issued: false, revoked: false };
+      // unknown — хариугүйтэй адил: дараагийн URL, дараа нь CDP CRL, дараа нь DSS (corpus v16; гарын үсэг зурагч, CA, TSA).
     }
     return undefined;
   }
@@ -747,10 +814,12 @@ export class OnlineStatus implements StatusSource {
       } catch {
         continue;
       }
-      if (!crl || !(await crlFor(crl, cert, issuer))) continue;
-      const t = crlListed(crl, cert);
-      if (t) return { issued: true, revoked: true, revokedAt: t };
-      if (freshAt(crl.thisUpdate, crl.nextUpdate, this.now, this.now)) return { issued: true, revoked: false };
+      if (!crl) continue;
+      const scope = await crlScopeOf(crl, cert, issuer);
+      if (scope === "out") continue;
+      const rv = crlRevokedIn(crl, cert, scope);
+      if (rv) return { issued: true, revoked: true, revokedAt: rv.time, reason: rv.reason };
+      if (scope === "complete" && freshAt(crl.thisUpdate, crl.nextUpdate, this.now, this.now)) return { issued: true, revoked: false };
     }
     return undefined;
   }

@@ -4,6 +4,7 @@ import { TAG, children, oidString, readNode } from "./asn1.js";
 import { fromLatin1 } from "./bytes.js";
 import { parseSignedData, verifySignedData } from "./cms.js";
 import { PdfError, PRef, Reader, Value, type PDict, type PStream } from "./pdf/reader.js";
+import { StreamGuard } from "./pdf/streamguard.js";
 import { checkSignatureFrom, sealCertificate, type Certificate } from "./x509.js";
 
 export const MAX_SIGNATURES = 16;
@@ -270,6 +271,10 @@ function stampMarker(r: Reader, w: Value): { docId: string; rev: string } | unde
   // absent entry or a direct null counts as no filter — an indirect reference, even to null, is not a candidate.
   n.key("Filter");
   if (st.hdr.has("Filter") && st.hdr.get("Filter") !== null) return undefined;
+  // /Filter is null, so the reader reads only /Length and /DecodeParms: when they point into an object stream, /DecodeParms
+  // holds a reference or a predictor, or /Length is an oversized plain object (StreamGuard, Go pdfwork.StreamGuard), the
+  // stream is not read — the same failure as an unreadable single-widget candidate (prepare → PDF_INVALID, Go readStamp).
+  if (new StreamGuard(r).unsafe(n)) throw new PdfError("seal stamp stream header cannot be read safely");
   // Reading the stream resolves its /DecodeParms (Go Value.Reader) — an unloadable one is a read failure of the candidate.
   n.key("DecodeParms");
   // Go io.NewSectionReader(f, offset, /Length): a negative or over-long /Length reads what the file holds.

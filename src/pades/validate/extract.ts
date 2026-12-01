@@ -7,6 +7,7 @@ import { concat, equal, fromLatin1, toHex } from "../bytes.js";
 import { digest, sha256 } from "../crypto.js";
 import { StructureError, checkStructure } from "../pdf/nesting.js";
 import { PRef, Reader, isOOM, type Value } from "../pdf/reader.js";
+import { StreamGuard } from "../pdf/streamguard.js";
 import { OID, parseCertificate, sealCertificateDER, verifySignature, type Certificate } from "../x509.js";
 import { fromPrecise, hexSerial, pdfText, ZERO_TIME, type GoTime } from "./gofmt.js";
 import { Revisions, type SigMeta } from "./revisions.js";
@@ -134,7 +135,7 @@ export async function extract(doc: Uint8Array, profile: Profile = "own"): Promis
     }
     if (sigs.length === 0) throw new ExtractError("no_signature");
     for (const s of sigs) s.visible = visible.get(s.objNum) ?? false;
-    dss = extractDSS(rdr.trailerValue().key("Root").key("DSS"));
+    dss = extractDSS(new StreamGuard(rdr), rdr.trailerValue().key("Root").key("DSS"));
   } catch (e) {
     if (e instanceof ExtractError) throw e;
     if (isOOM(e)) throw e; // санах ой дууссан — «задрахгүй баримт» биш
@@ -760,8 +761,11 @@ const MAX_DSS_TOTAL = 8 << 20;
 /**
  * /DSS-ийн /Certs /OCSPs /CRLs stream-уудыг тайлж уншина; задрахгүй / хязгаар хэтэрсэнийг алгасна. Нэг массив дахь ижил
  * объектын давхар заалтыг нэг удаа; /Certs → /OCSPs → /CRLs дарааллаар нийт MAX_DSS_TOTAL-аас хэтрэхийг алгасна (Go).
+ * Толгой нь StreamGuard-ийн дүрмээр аюултай stream-ийг (object stream руу заасан /Length /Filter /DecodeParms, тэдгээрт
+ * лавлагаа, predictor, том шууд бус /Length) уншихгүй — алгасна (нотолгоо алга: revocation_unavailable / LTV дутуу болж
+ * болох ч PDF_INVALID биш; Go extractDSS, corpus v16 dss-ocsp-stream-predictor).
  */
-function extractDSS(dss: Value): RawDSS | undefined {
+function extractDSS(guard: StreamGuard, dss: Value): RawDSS | undefined {
   if (dss.kind() !== "dict") return undefined;
   let total = 0;
   const read = (key: string): Uint8Array[] => {
@@ -770,7 +774,7 @@ function extractDSS(dss: Value): RawDSS | undefined {
     const seen = new Set<number>();
     for (let i = 0; i < arr.len() && i < MAX_DSS_ITEMS; i++) {
       const e = arr.index(i);
-      if (e.kind() !== "stream") continue;
+      if (e.kind() !== "stream" || guard.unsafe(e)) continue;
       const id = e.ptr.id;
       if (id !== 0) {
         if (seen.has(id)) continue;

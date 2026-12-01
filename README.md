@@ -951,7 +951,7 @@ try {
   гинж (үндэсний 01 → 02/03 → 04/05), KU/EKU, хугацаа (цагийн тэмдгийн цагт), RFC 3161 токен, гарын үсгийн ДАРААХ revision
   (eID-ийн гарын үсэг/LTV-ээс өөр бүх өөрчлөлт → `modified_after_signing`), харагдах гарын үсэг (APPEARANCE_SPEC §5), `ltv`,
   `certificate_level` (qcStatements: QUALIFIED/QSCD, бусад ADVANCED).
-- Цуцлалт (eID-ийн 04/05-аас гарсан гэрчилгээнд): онлайн — AIA OCSP, эс бөгөөс CDP CRL (`fetch` + AbortSignal; хөтөчид
+- Цуцлалт (eID-ийн 04/05-аас гарсан гэрчилгээнд): онлайн — AIA OCSP (`unknown` хариу = хариугүй), эс бөгөөс CDP CRL (`fetch` + AbortSignal; хөтөчид
   `http://ocsp.|crl.eidmongolia.mn` → https, CORS `*`); хариугүй эсвэл `offline: true` бол баримтын DSS. Аль нь ч үгүй →
   `revocation_unavailable`. Сүлжээгээр зөвхөн гэрчилгээний serial (OCSP хүсэлт) явна.
 - Цуцлалтын нотолгооны дүрэм (0.21.0, Go v0.7.2-тэй ижил, golden validate v4): OCSP нь ЭНЭ гэрчилгээнийх (CertID =
@@ -960,12 +960,28 @@ try {
   thisUpdate…nextUpdate нь шалгах цагийг хамарна (шалгах цаг = итгэмжлэгдсэн цагийн тэмдгийн цаг, эс бөгөөс `time`/одоо).
   Эс бөгөөс тооцохгүй → `revocation_unavailable`. Олгогчийн гарын үсэгтэй «revoked» (OCSP эсвэл CRL, онлайн эсвэл DSS)
   нь «good»-ийг үргэлж давна. **Өмнө `valid` байсан зарим баримт одоо `indeterminate` эсвэл `invalid`.**
+- CRL-ийн хүрээ, OCSP responder, TSA (validate корпус v16, Go v0.33.0): CRL нь гэрчилгээг хамрах ёстой (RFC 5280 §6.3.3) —
+  олгогч `cRLSign`-тэй; Issuing Distribution Point-ийн `onlyContainsUserCerts`/`onlyContainsCACerts` гэрчилгээний төрөлтэй
+  таарч, distributionPoint нэр нь гэрчилгээний CDP-тэй таарна; indirect CRL ба үл мэдэх critical (CRL эсвэл мөрийн)
+  өргөтгөл → тооцохгүй; delta CRL, `onlySomeReasons`, гэрчилгээний CDP-ийн reasons-аар хязгаарлагдсан DP → зөвхөн «revoked»
+  нотолгоо, хэзээ ч «good» биш. OCSP хариуг олгогч өөрөө эсвэл түүний delegated responder зурна: тэр CA-ийн гаргасан,
+  `id-kp-OCSPSigning`, `id-pkix-ocsp-nocheck`-тэй (RFC 6960-аас хатуу: nocheck-гүй responder-ийг ашиглахгүй; өөр нотолгоо
+  алга бол `revocation_unavailable`), хариуны producedAt-д хүчинтэй. Цагийн тэмдгийн TSA-ийн гэрчилгээг ижил эх сурвалжаас
+  (онлайн → DSS, genTime-д, ямар ч олгогч) шалгана: genTime-аас ХОЙШ `affiliationChanged`/`superseded`/
+  `cessationOfOperation`-оор цуцлагдсан → цагийн тэмдэг итгэмжлэгдсэн хэвээр (RFC 3161 §4 — ажлаас гарсан TSA);
+  genTime-д/өмнө, эсвэл `keyCompromise`/`cACompromise`/unspecified/шалтгаангүй → итгэхгүй (`timestamp_invalid`, одоогийн
+  цагаар шалгана); тогтоогдоогүй → `revocation_unavailable`. `/Length`, `/Filter`, `/DecodeParms` нь object stream руу
+  заасан, `/Filter`/`/DecodeParms`-д лавлагаатай, decode predictor-тэй эсвэл шууд бус `/Length` объект нь 4 KiB-аас том DSS
+  stream-ийг уншихгүй (нотолгоо алга); `prepare` ийм тамганы дардсын stream-ийг уншигдахгүй гэж үзнэ (`PDF_INVALID`).
 - Итгэлгүй PDF: задлахын өмнө массив/толийн давхарлалт > 256 → `PDF_INVALID` (`prepare` ч мөн; `complete` —
   `STATE_INVALID`). Хамгаалалтын нэг давхарга л — хэмжээ (≤ 10 MiB) ба хугацааг хязгаарла.
 - **Хатууруулалтын хязгаар (validate корпус v14).** Задлахын өмнө: xref хэсэг ≤ 128 (trailer + xref stream), xref stream-ийн
   `/W` элемент бүр 0…8 байт, нийлбэр > 0, `/Index`-ийн start + count ≤ 2^21, бүх xref stream-ийн мөр ≤ 2^21, xref/object
-  stream ганц шүүлтүүртэй, задалсан xref + object stream нийт ≤ 32 MiB, object stream-ийн гишүүн хайлтын ажил (толгойн хос ×
-  задалсан урт, нийлбэр) ≤ 1 GiB → эс бөгөөс `PDF_INVALID`. Гарын үсэг бүрд: CMS-д (ба цагийн тэмдгийн токенд) ≤ 32
+  stream ганц шүүлтүүртэй, задалсан xref + object stream нийт ≤ 32 MiB, object stream-ийн гишүүн хайлтын ажил — корпус
+  v16-аас: Σ хос² ≤ 2^25, Σ (гишүүн бүрд хүрэх задалсан байт + 32 × шахсан байт) ≤ 2^33, Σ хос × max(задалсан, шахсан урт)
+  ≤ 2^30 (ганц object stream ≤ 5 792 гишүүн), xref-ийн заасан `/Type /ObjStm` stream `/Extends`-гүй; ямар ч stream-ийн
+  `/DecodeParms` `/Columns` шууд бүхэл 1…2^20 (xref stream 1…64), `/Predictor`, `/Columns`, `/DecodeParms` массивын
+  элементэд лавлагаагүй → эс бөгөөс `PDF_INVALID`. Гарын үсэг бүрд: CMS-д (ба цагийн тэмдгийн токенд) ≤ 32
   гэрчилгээ, RSA модуль ≤ 8192 бит, илтгэгч ≤ 2^32−1, гэрчилгээ/TSTInfo-ийн serial ≤ 160 бит → эс бөгөөс
   `malformed_signature` (цагийн тэмдэг → `timestamp_invalid`). DSS: массив бүрд ≤ 64 мөр, тус бүр ≤ 1 MiB, нийт тайлсан
   ≤ 8 MiB, нэг массивт хоёр удаа заасан stream-ийг нэг удаа; OCSP/CRL бүрийг нэг шалгалтад нэг удаа задалж шалгана.
@@ -974,7 +990,7 @@ try {
   `modified_after_signing`; хожмын гарын үсэг өөрөө бүрэн бүтэн бол л «зөвхөн гарын үсгийн өргөтгөл» (дардасны `/Name`-ийг
   гэрчилгээний нэртэй харьцуулахгүй — eID desktop клиент тэнд порталын кирилл нэр бичдэг, `signerName` дурын нэр өгч болно;
   `signer_name` үргэлж гэрчилгээнээс); гарын үсгийн дараа өөрчлөгдсөн баримтад `platform_attested` хэзээ ч үгүй.
-  Go `pades.ValidatePDF`-тэй ижил (golden validate v15). Зөвхөн TS: 128 байтаас урт эсвэл arc нь 63 битээс их OID задрахгүй
+  Go `pades.ValidatePDF`-тэй ижил (golden validate v16). Зөвхөн TS: 128 байтаас урт эсвэл arc нь 63 битээс их OID задрахгүй
   (өмнө нь квадрат хугацаатай байв); гэрчилгээ/CRL/OCSP-ийн RSA-PSS гарын үсэгт SHA-256/384/512, ижил MGF1 hash, salt = hash-ийн
   урт заавал (Go `crypto/x509` шиг); PDF уншигч object stream-ийг нэг удаа индекслэж, `/Prev` гинжийг 128 хэсгээр, xref stream-ийн
   мөрийг max(`/Size`, 2^21)-ээр, задлалтыг баримтад 256 MiB-ээр хязгаарлана. Задлах үе шатны алдаа бүр `PDF_INVALID`; санах ой
