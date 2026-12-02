@@ -112,7 +112,16 @@ class Lexer {
     start: number,
     private readonly allowEOF = false,
   ) {
-    this.pos = start;
+    this.pos = this.checkPos(start);
+  }
+
+  /**
+   * Байрлал нь 0…len (allowEOF-д len-ээс цааш ч — EOF) бүхэл тоо. Сөрөг байрлалд байт `undefined` болж, −2^54-аас бага үед
+   * pos++ ахихгүй — readKeyword санах ой дуустал мөр уртасгадаг байв (xref-ийн сөрөг offset; Go энгийн алдаа өгнө).
+   */
+  private checkPos(p: number): number {
+    if (!Number.isSafeInteger(p) || p < 0 || (p > this.data.length && !this.allowEOF)) throw new PdfError(`malformed PDF: invalid offset ${p}`);
+    return p;
   }
 
   readByte(): number {
@@ -139,7 +148,7 @@ class Lexer {
   }
 
   seek(p: number): void {
-    this.pos = p;
+    this.pos = this.checkPos(p);
   }
 
   readToken(): Token {
@@ -869,7 +878,9 @@ export class Reader {
         const o = ix.lookup(ptr.id);
         if (o !== undefined) {
           const b = new Lexer(ix.data, 0, true);
-          b.seek(Number(BigInt.asIntN(64, first + o)));
+          // Өгөгдлөөс цааш — EOF (өмнөхтэй ижил); сөрөг — PdfError (checkStructure өмнө нь татгалзана).
+          const at = BigInt.asIntN(64, first + o);
+          b.seek(at > BigInt(ix.data.length) ? ix.data.length : Number(at));
           x = asObj(b.readObject()) ?? null;
           break;
         }

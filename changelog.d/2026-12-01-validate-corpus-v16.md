@@ -55,6 +55,13 @@ Reader hardening found while porting:
   no longer allocates a 2^24-row table; empty rows share one object.
 - OCSP `revocationReason` and CRL `reasonCode` are decoded as Go does (minimal DER; int32 / int64); an extra element in an
   OCSP `revoked` status or a CRL entry is ignored as in Go, instead of discarding the whole response or CRL.
+- An xref row with a negative offset (such as `-9223372036854775808`) made the reader read at a negative position and
+  loop until the process ran out of memory (Node aborted; a browser tab crashed); shipped in 0.50.2. A read position
+  that is negative, not a safe integer or beyond the file is now a `PdfError` (`PDF_INVALID`; Go fails to load such an
+  object). The validate parser and the structure / content scanners only read within bounds and were not affected.
+- OCSP `revoked` status: the element after `revocationTime` is read as Go's `encoding/asn1` reads the reason field — a
+  zero-length `[0]`, or an element header that ends the `RevokedInfo`, rejects the response. OCSP responses with more
+  than one certificate are still accepted (the first is used, as in Go).
 - The structure check no longer re-scans an object stream's first member once per non-integer offset (Go `firstDone`), so
   such a document is not rejected for running out of scan budget where Go accepts it.
 
@@ -67,5 +74,5 @@ revocationReason / producedAt, `complete`'s responder and CRL rules), `src/pades
 `addRevocation`, LTV coverage, DSS / online status), `src/pades/pdf/streamguard.ts` (new), `src/pades/validate/extract.ts`,
 `src/pades/pdf/dss.ts`, `src/pades/precheck.ts`, `src/pades/pdf/nesting.ts`, `src/pades/pdf/reader.ts`. Tests:
 `test/validate-v16.test.ts` (CRL scopes of the corpus CRLs, delegated responders, reason merging, the stream guard,
-the stamp and DSS-revision guard, `/Columns` caps, `/Extends`, the 5 792-member boundary, reader `/Columns`) and the 112
-corpus cases. Verified by PR CI.
+the stamp and DSS-revision guard, `/Columns` caps, `/Extends`, the 5 792-member boundary, reader `/Columns`, the OCSP
+reason field), `test/pades-lexer-loop.test.ts` (negative / out-of-file xref offsets) and the 112 corpus cases. Verified by PR CI.

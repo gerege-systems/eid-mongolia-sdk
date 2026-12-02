@@ -171,8 +171,16 @@ export async function parseOCSP(der: Uint8Array, serial: bigint | undefined, iss
     const rt = expect(readNode(st.value, 0), TAG.GeneralizedTime, "revocationTime");
     revokedAt = parsePreciseTime(rt);
     const p = rt.raw.length;
-    if (st.value[p] === 0xa0) {
-      revocationReason = derEnum(expect(readNode(readNode(st.value, p).value, 0), TAG.ENUMERATED, "CRLReason").value, 32);
+    if (p < st.value.length) {
+      // Go encoding/asn1 parseField (go1.25 asn1.go:776-811) for the Reason field: the next element's header must parse
+      // (parseTagAndLength), must not end the SEQUENCE ("explicit tag has no child"), and a matching [0] of length 0 is
+      // an error ("zero length explicit tag was not an asn1.Flag"); any other tag = absent reason, rest ignored.
+      const h = goTagAndLength(st.value, p);
+      if (h.end === st.value.length) throw new Error("asn1: explicit tag has no child");
+      if (h.cls === 2 && h.tag === 0 && (h.length === 0 || h.compound)) {
+        if (h.length === 0) throw new Error("asn1: zero length explicit tag was not an asn1.Flag");
+        revocationReason = derEnum(expect(readNode(readNode(st.value, p).value, 0), TAG.ENUMERATED, "CRLReason").value, 32);
+      }
     }
   }
   const thisUpdate = parsePreciseTime(expect(single[2], TAG.GeneralizedTime, "thisUpdate"));
@@ -197,6 +205,48 @@ export async function parseOCSP(der: Uint8Array, serial: bigint | undefined, iss
     producedAt,
     certificate,
   };
+}
+
+/**
+ * Go encoding/asn1 parseTagAndLength (go1.25 asn1.go:554-628, parseBase128Int :300-331): class, constructed, tag number,
+ * length and the header end; DER-minimal tag/length; the content's bounds are not checked (as in Go).
+ */
+function goTagAndLength(b: Uint8Array, off: number): { cls: number; compound: boolean; tag: number; length: number; end: number } {
+  let p = off;
+  const t0 = b[p++]!;
+  let tag = t0 & 0x1f;
+  if (tag === 0x1f) {
+    let v = 0;
+    for (let shifted = 0; ; shifted++) {
+      if (p >= b.length) throw new Error("asn1: truncated base 128 integer");
+      if (shifted === 5) throw new Error("asn1: base 128 integer too large");
+      const c = b[p++]!;
+      if (shifted === 0 && c === 0x80) throw new Error("asn1: integer is not minimally encoded");
+      v = v * 128 + (c & 0x7f);
+      if (!(c & 0x80)) {
+        if (v > 0x7fffffff) throw new Error("asn1: base 128 integer too large");
+        break;
+      }
+    }
+    if (v < 0x1f) throw new Error("asn1: non-minimal tag");
+    tag = v;
+  }
+  if (p >= b.length) throw new Error("asn1: truncated tag or length");
+  const l0 = b[p++]!;
+  let length = l0 & 0x7f;
+  if (l0 & 0x80) {
+    if (length === 0) throw new Error("asn1: indefinite length found (not DER)");
+    const n = length;
+    length = 0;
+    for (let i = 0; i < n; i++) {
+      if (p >= b.length) throw new Error("asn1: truncated tag or length");
+      if (length >= 1 << 23) throw new Error("asn1: length too large");
+      length = length * 256 + b[p++]!;
+      if (length === 0) throw new Error("asn1: superfluous leading zeros in length");
+    }
+    if (length < 0x80) throw new Error("asn1: non-minimal length");
+  }
+  return { cls: t0 >> 6, compound: (t0 & 0x20) !== 0, tag, length, end: p };
 }
 
 /** a, b нь ижил гэрчилгээ (байт-ижил) эсвэл ижил subject + түлхүүр (дахин олгосон ижил CA). */

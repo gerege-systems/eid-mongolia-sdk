@@ -471,6 +471,19 @@ test("OCSP revoked status: an extra element is ignored (Go encoding/asn1), a non
   await assert.rejects(I.parseOCSP(ocspRevoked([t, I.tlv(0xa0, I.tlv(0x0a, Uint8Array.of(0, 4)))]), 7n, undefined));
 });
 
+test("OCSP revoked status: the element after revocationTime is read as Go's Reason field (go1.25 asn1.go:776-811)", async () => {
+  const t = gt("20261014030000Z");
+  const none = new Uint8Array();
+  // A zero-length [0] (primitive or constructed) is "zero length explicit tag was not an asn1.Flag".
+  await assert.rejects(I.parseOCSP(ocspRevoked([t, I.tlv(0x80, none), I.intFromBig(1n)]), 7n, undefined));
+  await assert.rejects(I.parseOCSP(ocspRevoked([t, I.tlv(0xa0, none), I.intFromBig(1n)]), 7n, undefined));
+  // A header that ends the RevokedInfo is "explicit tag has no child", whatever its tag.
+  await assert.rejects(I.parseOCSP(ocspRevoked([t, I.tlv(0x04, none)]), 7n, undefined));
+  // A primitive [0] with content is not the explicit Reason: absent (0), the rest ignored.
+  const prim = await I.parseOCSP(ocspRevoked([t, I.tlv(0x80, Uint8Array.of(4))]), 7n, undefined);
+  assert.deepEqual([prim.status, prim.revocationReason], ["revoked", 0]);
+});
+
 /** An unsigned CRL (parseCRL checks no signature) with one entry: serial 7, then the given extra elements. */
 function crlWith(entryExtra: Uint8Array[]): Uint8Array {
   const entry = I.seq(I.intFromBig(7n), ut("261014030000Z"), ...entryExtra);
