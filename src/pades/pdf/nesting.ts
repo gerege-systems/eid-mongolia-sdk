@@ -8,7 +8,7 @@
 
 import { fromLatin1 } from "../bytes.js";
 import { InflateLimitError, zlibInflatePrefix } from "./inflate.js";
-import { NO_PTR, PRef, PStream, Reader, isOOM, type ObjPtr, type PObj } from "./reader.js";
+import { NO_PTR, PRef, PStream, Reader, Value, WorkLimitError, isOOM, type ObjPtr, type PObj } from "./reader.js";
 
 /** PDF объектын массив/толийн давхарлалтын дээд гүн (Go validate.MaxNesting). */
 export const MAX_NESTING = 256;
@@ -21,10 +21,21 @@ const MAX_OBJSTM_CHAIN = 64;
 /** xref хэсгийн дээд тоо (Go maxXrefSections). */
 const MAX_XREF_SECTIONS = 128;
 /**
- * ObjStm-ийн гишүүн хайлтын ажлын дээд хэмжээ (Go maxObjStmWork): Σ (толгойд уншсан хосын тоо × задалсан өгөгдлийн урт).
- * Индексгүй уншигч (Go-ийн digitorus) гишүүн бүрд stream-ийг дахин задалж толгойг эхнээс нь уншдаг.
+ * ObjStm-ийн гишүүн хайлтын ажил (Go chargeObjStm, corpus v16). Go-ийн уншигч (digitorus) гишүүн бүрд stream-ийг дахин
+ * задалж толгойг эхнээс нь токенчилдог тул хязгаарыг тэр уншигчаар хэмжсэн; энэ SDK-ийн уншигч ObjStm-ийг нэг удаа
+ * задалж индекслэдэг ч дүгнэлт Go-той ижил байх ёстой:
+ * - Σ хос² ≤ 2^25 (толгойн токенчлол; ганц ObjStm-д хамгийн ихдээ 5 792 гишүүн);
+ * - Σ (posSum + 32 × ⌊posSum / n⌋ × c) ≤ 2^33 (задлалт; posSum = Σ min(First + offset, n), n — задалсан, c — шахсан урт);
+ * - Σ хос × max(n, c) ≤ 2^30 (нэг дамжлага; v14/v15-ийн «хос × урт ≤ 2^30»).
  */
-const MAX_OBJSTM_WORK = 2 ** 30;
+const MAX_OBJSTM_WORK = 2 ** 33;
+const MAX_OBJSTM_PAIR_READS = 2 ** 25;
+const OBJSTM_COMPRESSED_WEIGHT = 32;
+const MAX_OBJSTM_PASS = 2 ** 30;
+/** xref stream-ийн /DecodeParms /Columns-ийн дээд утга (Go maxPredictorColumns: мөр нь Σ /W ≤ 24 байт). */
+const MAX_XREF_PREDICTOR_COLUMNS = 64;
+/** Бусад stream-ийн predictor-ийн /Columns-ийн дээд утга (Go maxStreamColumns = 2^20; уншигчийн буфер 1+Columns байт). */
+const MAX_STREAM_COLUMNS = 1 << 20;
 
 export class StructureError extends Error {
   constructor() {
@@ -46,11 +57,16 @@ const isInt = (s: string): boolean => INT_RE.test(s) && BigInt(s) <= INT64_MAX &
 
 /** Go `v, _ := strconv.ParseInt(s, 10, 64)`: синтакс алдаа → 0, хэтрэлт → ±MaxInt64. */
 function parseInt64(s: string): number {
-  if (!INT_RE.test(s)) return 0;
+  return Number(parseInt64Big(s));
+}
+
+/** parseInt64-ийн нарийн (bigint) хувилбар — int64-ийн wrap-тай тооцоонд. */
+function parseInt64Big(s: string): bigint {
+  if (!INT_RE.test(s)) return 0n;
   const v = BigInt(s);
-  if (v > INT64_MAX) return Number(INT64_MAX);
-  if (v < -INT64_MAX - 1n) return -Number(INT64_MAX) - 1;
-  return Number(v);
+  if (v > INT64_MAX) return INT64_MAX;
+  if (v < -INT64_MAX - 1n) return -INT64_MAX - 1n;
+  return v;
 }
 
 const enum Tok {
@@ -155,7 +171,18 @@ interface ObjStmInfo {
   filters: number;
   parms: boolean;
   indirect: boolean;
-  first: number;
+  /**
+   * /DecodeParms-ийн predictor-ийн мөр (Go objStmInfo): уншигч /Predictor 12 үед 1+Columns байтын буфер хуваарилна.
+   * parmsRef — /DecodeParms-ийн дотор ямар ч лавлагаа (xref stream-д хориотой); parmsLibRef — уншигчийн resolve хийдэг
+   * лавлагаа (/DecodeParms массивын элемент, параметрийн /Predictor /Columns); columnsBad — параметрийн /Columns шууд
+   * бүхэл биш эсвэл < 1; columnsMax — хамгийн их бүхэл /Columns.
+   */
+  parmsRef: boolean;
+  parmsLibRef: boolean;
+  columnsBad: boolean;
+  columnsMax: number;
+  /** /First (Go int64; offset-тэй нэмэхэд wrap — bigint). */
+  first: bigint;
   nCount: number;
   /** xref stream: /W, /Index-ийн бүхэл утгууд (давхар түлхүүрийн сүүлийнх); бүхэл биш элемент → *Bad. */
   w: number[];
@@ -175,10 +202,12 @@ class Scan {
   bigSize = false;
   /** Одоогийн дээд түвшний объект `trailer` түлхүүр үгийн араас (checkStructure тавина). */
   fromTrailer = false;
-  /** xref хэсгийн тоо, xref stream-ийн мөрийн нийлбэр, ObjStm-ийн гишүүн хайлтын ажил (Go nestScan). */
+  /** xref хэсгийн тоо, xref stream-ийн мөрийн нийлбэр, ObjStm-ийн гишүүн хайлтын ажил (Go nestScan; MAX_OBJSTM_*). */
   sections = 0;
   xrefEntries = 0;
   objStmWork = 0;
+  objStmPairReads = 0;
+  objStmPass = 0;
 
   constructor(
     public budget: number,
@@ -203,7 +232,11 @@ class Scan {
       filters: 0,
       parms: false,
       indirect: false,
-      first: 0,
+      parmsRef: false,
+      parmsLibRef: false,
+      columnsBad: false,
+      columnsMax: 0,
+      first: 0n,
       nCount: 0,
       w: [],
       index: [],
@@ -226,6 +259,9 @@ class Scan {
           stack.pop();
           if (stack.length === 0) {
             if (trailer) this.sections++;
+            // Ямар ч stream-ийн (ба толийн) /DecodeParms: /Columns шууд бүхэл 1…2^20, уншигчийн resolve хийдэг лавлагаагүй
+            // (Go: уншигч /Type-ийг шалгахаас өмнө stream-ийг нээж болно).
+            if (info.parmsLibRef || info.columnsBad || info.columnsMax > MAX_STREAM_COLUMNS) throw new StructureError();
             if (allowStream && !trailer && info.typ === "XRef") this.xrefStm(info);
             if (allowStream && (info.typ === "ObjStm" || info.typ === "XRef" || info.indirect)) this.objStm(l, info);
             return;
@@ -283,6 +319,12 @@ class Scan {
               const t3 = l.next();
               if (t3 === Tok.Word && l.val === "R") {
                 if (stack.length === 1 && stack[0]!.dict && ["Type", "Filter", "DecodeParms", "N", "First"].includes(stack[0]!.key)) info.indirect = true;
+                const n = stack.length;
+                if (n >= 2 && stack[0]!.dict && stack[0]!.key === "DecodeParms") {
+                  info.parmsRef = true;
+                  const top1 = stack[n - 1]!;
+                  if ((n === 2 && !stack[1]!.dict) || (top1.dict && (top1.key === "Predictor" || top1.key === "Columns"))) info.parmsLibRef = true;
+                }
                 // /Filter [6 0 R] — reader index()-ээр resolve хийж задална (DecodeParms-ийн гүн дэх лавлагаа, жишээ нь
                 // /JBIG2Globals, хууль ёсны тул зөвхөн Filter).
                 if (stack.length === 2 && stack[0]!.dict && stack[0]!.key === "Filter") info.indirect = true;
@@ -322,6 +364,11 @@ class Scan {
 
   /** Дээд түвшний толийн (ба /Filter массивын) энгийн утгыг тэмдэглэнэ. */
   noteScalar(stack: Frame[], info: ObjStmInfo, tok: Tok, val: string): void {
+    const n = stack.length;
+    if (n >= 2 && stack[0]!.dict && stack[0]!.key === "DecodeParms" && stack[n - 1]!.dict && stack[n - 1]!.key === "Columns") {
+      if (tok !== Tok.Word || !isInt(val) || BigInt(val) < 1n) info.columnsBad = true;
+      else info.columnsMax = Math.max(info.columnsMax, parseInt64(val));
+    }
     if (stack.length === 1 && stack[0]!.dict) {
       switch (stack[0]!.key) {
         case "Type":
@@ -349,7 +396,7 @@ class Scan {
           info.sizeSet = tok === Tok.Word && isInt(val);
           break;
         case "First":
-          info.first = parseInt64(val);
+          info.first = parseInt64Big(val);
           break;
         case "Length":
           info.length = tok === Tok.Word && isInt(val) && parseInt64(val) >= 0 ? parseInt64(val) : -1;
@@ -404,10 +451,20 @@ class Scan {
     if (this.xrefEntries > MAX_XREF_SIZE) throw new StructureError();
   }
 
-  /** Go chargeObjStm: хосын тоо × өгөгдлийн урт → MAX_OBJSTM_WORK. */
-  private chargeObjStm(pairs: number, n: number): void {
-    if (pairs > 0 && n > 0 && pairs > (MAX_OBJSTM_WORK - this.objStmWork) / n) throw new StructureError();
-    this.objStmWork += pairs * n;
+  /**
+   * Go chargeObjStm — нэг ObjStm-ийн гишүүн хайлтын ажил (n — задалсан урт, c — шахсан урт; FlateDecode биш бол 0):
+   * хос² → MAX_OBJSTM_PAIR_READS; хос × max(n, c) → MAX_OBJSTM_PASS; posSum + 32 × ⌊posSum / n⌋ × c → MAX_OBJSTM_WORK
+   * (нийлбэрүүд). Go-ийн бүхэл хуваалттай ижил.
+   */
+  private chargeObjStm(pairs: number, n: number, posSum: number, c: number): void {
+    if (pairs > 0 && pairs > Math.floor((MAX_OBJSTM_PAIR_READS - this.objStmPairReads) / pairs)) throw new StructureError();
+    this.objStmPairReads += pairs * pairs;
+    const m = Math.max(n, c);
+    if (pairs > 0 && m > 0 && pairs > Math.floor((MAX_OBJSTM_PASS - this.objStmPass) / m)) throw new StructureError();
+    this.objStmPass += pairs * m;
+    const w = n > 0 ? posSum + OBJSTM_COMPRESSED_WEIGHT * Math.floor(posSum / n) * c : 0;
+    if (w > MAX_OBJSTM_WORK - this.objStmWork) throw new StructureError();
+    this.objStmWork += w;
   }
 
   /** `stream`-ийн араас FlateDecode өгөгдлийг (zlib өөрөө төгсөнө) задалж, толгойн offset бүрээс объектыг шалгана. */
@@ -420,19 +477,24 @@ class Scan {
     if (p < b.length && b[p] === 0x0d) p++;
     if (p < b.length && b[p] === 0x0a) p++;
     if (info.typ === "XRef") {
+      // xref stream: /DecodeParms-д лавлагаагүй, /Columns ≤ 64 (Go maxPredictorColumns).
+      if (info.parmsRef || info.columnsMax > MAX_XREF_PREDICTOR_COLUMNS) throw new StructureError();
       this.xrefData(b.subarray(p), info);
       return;
     }
     if (info.filters === 0) {
       // шахаагүй ObjStm — өгөгдөл нь файлын үлдсэн хэсэг; ажлын тооцоонд шууд /Length (байвал)
       const data = b.subarray(p);
-      const pairs = this.objStmData(data, info);
-      this.chargeObjStm(pairs, info.length >= 0 ? Math.min(data.length, info.length) : data.length);
+      const n = info.length >= 0 ? Math.min(data.length, info.length) : data.length;
+      const { pairs, posSum } = this.objStmData(data, info, n);
+      this.chargeObjStm(pairs, n, posSum, 0);
       return;
     }
     if (info.filters > 1) throw new StructureError(); // reader [/FlateDecode /FlateDecode …]-г гинжлэн задалдаг — давтахгүй, fail-closed
     if (info.filter !== "FlateDecode") return; // reader дэмжихгүй шүүлтүүр
     if (info.parms) throw new StructureError(); // predictor-тэй ObjStm-ийг давтахгүй — fail-closed
+    // c — шахсан өгөгдлийн урт: шууд /Length (уншигч зөвхөн тэр мужаас задална), байхгүй бол файлын үлдэгдэл.
+    const c = info.length >= 0 ? Math.min(b.length - p, info.length) : b.length - p;
     let data: Uint8Array;
     try {
       // Файлын үлдсэн хэсгийг (уншигч /Length хүртэл) — /Length-ийн араах эвдэрсэн байтын алдаанд тайлсан хэсгийг шалгана.
@@ -444,8 +506,8 @@ class Scan {
     }
     this.inflateLeft -= data.length;
     this.budget -= data.length;
-    const pairs = this.objStmData(data, info);
-    this.chargeObjStm(pairs, data.length);
+    const { pairs, posSum } = this.objStmData(data, info, data.length);
+    this.chargeObjStm(pairs, data.length, posSum, c);
   }
 
   /**
@@ -467,23 +529,31 @@ class Scan {
     this.inflateLeft -= data.length;
   }
 
-  /** Толгойн хос бүрийн объектыг шалгана; буцаах утга — уншсан хосын тоо (эхний токен нь EOF биш давталт, Go-той ижил). */
-  private objStmData(data: Uint8Array, info: ObjStmInfo): number {
+  /**
+   * Go objStmData — толгойн хос бүрийн объектыг шалгана. pairs — уншсан хосын тоо (эхний токен нь EOF биш давталт),
+   * posSum — Σ min(First + offset, n) (offset ≥ 0; уншигч гишүүнийг олохын тулд задлах байт). Offset-ийг Go-ийн уншигчтай
+   * ижлээр: бүхэл биш токен (мөн EOF, int64-аас хэтэрсэн) = 0, First + offset нь int64-ийн wrap-тай; сөрөг байрлал →
+   * StructureError (шалгаж чадахгүй байрлал, хууль ёсны баримтад гардаггүй).
+   */
+  private objStmData(data: Uint8Array, info: ObjStmInfo, n: number): { pairs: number; posSum: number } {
     const l = new Lex(data, 0);
     let pairs = 0;
+    let posSum = 0;
+    let firstDone = false; // бүхэл бус offset олон байж болно — `first`-ийг нэг л удаа шалгана (Go)
     for (let i = 0; i < info.nCount; i++) {
       if (l.next() === Tok.EOF) break;
       pairs++;
-      const t = l.next();
-      if (t === Tok.EOF) break;
-      // reader: бүхэл биш offset → 0, сөрөг /First ч first+off ≥ 0 бол уншина — ижил байрлалыг шалгана.
-      const at = info.first + (t === Tok.Word ? parseInt64(l.val) : 0);
-      if (at < 0 || at >= data.length) continue;
+      const off = l.next() === Tok.Word && isInt(l.val) ? BigInt(l.val) : 0n;
+      const at = BigInt.asIntN(64, info.first + off);
+      if (at < 0n) throw new StructureError();
+      posSum += at < BigInt(n) ? Number(at) : n;
+      if (at >= BigInt(data.length) || (at === info.first && firstDone)) continue;
+      firstDone ||= at === info.first;
       if (this.budget < 0) throw new StructureError();
-      this.object(data, at, false);
+      this.object(data, Number(at), false);
     }
     if (this.budget < 0) throw new StructureError();
-    return pairs;
+    return { pairs, posSum };
   }
 }
 
@@ -517,14 +587,17 @@ export function checkStructure(doc: Uint8Array): void {
  * Go checkObjStmGraph (PRECHECKS #2b): уншигч ObjStm доторх объектыг уншихдаа агуулагч stream-ийг (мөн толгойн
  * /Length /Filter /DecodeParms /N /First /Extends лавлагааг) рекурсээр resolve хийдэг — мөчлөг нь хязгааргүй рекурс.
  * ISO 32000-1 §7.5.7-оор хууль ёсны баримтад гардаггүй тул fail-closed: агуулагч нь өөрөө ObjStm доторх объект;
- * агуулагч (ба /Extends-ээр холбогдсон) stream-ийн толгойн лавлагаа ObjStm доторх объект руу; /Extends мөчлөг / > 64.
- * Уншигч нээгдэхгүй эсвэл задрахгүй бол энд шийдэхгүй (дуудагч өөрөө PDF_INVALID болгоно).
+ * агуулагч (ба /Extends-ээр холбогдсон) stream-ийн толгойн лавлагаа ObjStm доторх объект руу; /Extends мөчлөг / > 64;
+ * xref-ийн заасан /Type /ObjStm агуулагч /Extends-тэй (corpus v16: Go-ийн уншигч хайлт бүрд бүх гинжийг уншдаг; хууль
+ * ёсны бичигчид /Extends ашигладаггүй). Уншигч нээгдэхгүй эсвэл задрахгүй бол энд шийдэхгүй (дуудагч өөрөө PDF_INVALID
+ * болгоно); уншигчийн ажлын төсөв дууссан бол StructureError (Go graphRecovered).
  */
 function checkObjStmGraph(doc: Uint8Array): void {
   let r: Reader;
   try {
     r = new Reader(doc);
   } catch (e) {
+    if (e instanceof WorkLimitError) throw new StructureError();
     if (isOOM(e)) throw e;
     return;
   }
@@ -543,18 +616,32 @@ function checkObjStmGraph(doc: Uint8Array): void {
       const k = `${p.id} ${p.gen}`;
       if (seen.has(k) || seen.size > MAX_OBJSTM_CHAIN) throw new StructureError();
       seen.add(k);
-      let v: PObj | undefined;
+      let val: Value;
       try {
         const e = xr[p.id]!.ptr;
-        v = r.resolve(e, new PRef(e.id, e.gen)).data;
+        val = r.resolve(e, new PRef(e.id, e.gen));
       } catch (err) {
+        if (err instanceof WorkLimitError) throw new StructureError();
         if (isOOM(err)) throw err;
         return; // уншигч энд унадаг баримт — дуудагч PDF_INVALID
       }
+      const v = val.data;
       if (!(v instanceof PStream)) break;
       let bad = false;
       walkRefs(v.hdr, 0, (x) => (bad ||= inStream(x)));
       if (bad) throw new StructureError();
+      // xref-ийн заасан /Type /ObjStm агуулагч /Extends-тэй → fail-closed (Go: /Type-ийг толгойн лавлагааг шалгасны дараа).
+      if (p === c && v.hdr.has("Extends")) {
+        let typ: string;
+        try {
+          typ = val.key("Type").name();
+        } catch (err) {
+          if (err instanceof WorkLimitError) throw new StructureError();
+          if (isOOM(err)) throw err;
+          return;
+        }
+        if (typ === "ObjStm") throw new StructureError();
+      }
       const ext = v.hdr.get("Extends");
       if (!(ext instanceof PRef)) break;
       p = { id: ext.id, gen: ext.gen };
@@ -586,6 +673,7 @@ function checkObjStmIds(doc: Uint8Array): void {
   try {
     r = new Reader(doc);
   } catch (e) {
+    if (e instanceof WorkLimitError) throw new StructureError();
     if (isOOM(e)) throw e;
     return;
   }
@@ -620,6 +708,8 @@ function objStmHeaderIds(r: Reader, c: ObjPtr): number[] | undefined {
     n = v.key("N").int64();
     data = v.streamData(true);
   } catch (e) {
+    // The reader's work budget is not "unreadable": fail closed (Go checkObjStmIDsWith, corpus v16; it was accepted).
+    if (e instanceof WorkLimitError) throw new StructureError();
     if (isOOM(e)) throw e;
     return undefined;
   }

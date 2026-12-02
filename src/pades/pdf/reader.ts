@@ -5,9 +5,18 @@
 // object stream (/Extends). Шифрлэлтийг уншихгүй (Prepare өмнө нь PDF_ENCRYPTED буцаана).
 
 import { fromLatin1 } from "../bytes.js";
-import { zlibInflate } from "./inflate.js";
+import { InflateLimitError, zlibInflate } from "./inflate.js";
 
 export class PdfError extends Error {}
+
+/**
+ * Нэг Reader-ийн ажлын төсөв (MAX_DOC_INFLATE) дууссан — «задрахгүй stream» биш: урьдчилсан шалгалт (nesting.ts
+ * checkObjStmGraph / checkObjStmIds) үүнийг алгасахгүй, StructureError болгоно (Go pdfwork.LimitError, fail-closed).
+ */
+export class WorkLimitError extends PdfError {}
+
+/** PNG predictor-ийн /Columns-ийн дээд утга (Go validate maxStreamColumns = 2^20; checkStructure мөн хязгаарлана). */
+export const MAX_PREDICTOR_COLUMNS = 1 << 20;
 
 /**
  * Санах ой дууссан (V8 RangeError: «Invalid array length», «Array buffer allocation failed» …) эсэх — дуудлагын стек
@@ -103,7 +112,16 @@ class Lexer {
     start: number,
     private readonly allowEOF = false,
   ) {
-    this.pos = start;
+    this.pos = this.checkPos(start);
+  }
+
+  /**
+   * Байрлал нь 0…len (allowEOF-д len-ээс цааш ч — EOF) бүхэл тоо. Сөрөг байрлалд байт `undefined` болж, −2^54-аас бага үед
+   * pos++ ахихгүй — readKeyword санах ой дуустал мөр уртасгадаг байв (xref-ийн сөрөг offset; Go энгийн алдаа өгнө).
+   */
+  private checkPos(p: number): number {
+    if (!Number.isSafeInteger(p) || p < 0 || (p > this.data.length && !this.allowEOF)) throw new PdfError(`malformed PDF: invalid offset ${p}`);
+    return p;
   }
 
   readByte(): number {
@@ -130,7 +148,7 @@ class Lexer {
   }
 
   seek(p: number): void {
-    this.pos = p;
+    this.pos = this.checkPos(p);
   }
 
   readToken(): Token {
@@ -386,7 +404,10 @@ interface Xref {
   offset: number;
 }
 
-const ZERO_XREF = (): Xref => ({ ptr: NO_PTR, inStream: false, stream: NO_PTR, offset: 0 });
+// Хоосон мөр: бүх хоосон мөр нэг хөлдөөсөн объектыг хуваалцана (мөрийг газар дээр нь өөрчилдөггүй, солино) — xref
+// table-ийн «16777000 1» хэсгийн эхлэл шиг ганц мөрөөр 2^24 хоосон мөр үүсэхэд объект бүрийн санах ой (~0.7 GB) гарахгүй.
+const ZERO_XREF_ENTRY: Xref = Object.freeze({ ptr: NO_PTR, inStream: false, stream: NO_PTR, offset: 0 });
+const ZERO_XREF = (): Xref => ZERO_XREF_ENTRY;
 const ptrEq = (a: ObjPtr, b: ObjPtr): boolean => a.id === b.id && a.gen === b.gen;
 
 /** digitorus Value: data + түүнийг агуулсан объектын заагч. */
@@ -509,14 +530,24 @@ export class Value {
 
 function applyFilter(r: Reader, data: Uint8Array, name: string, param: Value): Uint8Array {
   if (name !== "FlateDecode") throw new PdfError(`unknown filter ${name}`);
-  if (r.inflateLeft <= 0) throw new PdfError("zlib: баримтын тайлалтын төсөв дууссан");
-  const out = zlibInflate(data, Math.min(MAX_STREAM_INFLATE, r.inflateLeft));
+  if (r.inflateLeft <= 0) throw new WorkLimitError("zlib: баримтын тайлалтын төсөв дууссан");
+  const limit = Math.min(MAX_STREAM_INFLATE, r.inflateLeft);
+  let out: Uint8Array;
+  try {
+    out = zlibInflate(data, limit);
+  } catch (e) {
+    if (e instanceof InflateLimitError && limit < MAX_STREAM_INFLATE) throw new WorkLimitError("zlib: баримтын тайлалтын төсөв дууссан");
+    throw e;
+  }
   r.inflateLeft -= out.length;
   const pred = param.key("Predictor");
   if (pred.kind() === "null") return out;
   if (pred.int64() !== 12) throw new PdfError("unknown predictor");
   // pngUpReader: мөр бүр [2, columns байт]; hist-д нэмнэ (hist[0] ч мөн нэмэгддэг, гаралтад орохгүй).
   const columns = param.key("Columns").int64();
+  // hist нь 1+Columns байт: халдагчийн /Columns-аар хэмжээ тогтоохгүй. Сөрөг утгад Go makeslice panic (→ PDF_INVALID),
+  // энд RangeError (санах ой дууссан мэт дамжих) биш PdfError; 2^20-оос их утгыг checkStructure өмнө нь татгалзсан.
+  if (columns < 0 || columns > MAX_PREDICTOR_COLUMNS) throw new PdfError("predictor /Columns хязгаараас гадуур");
   const row = 1 + columns;
   const hist = new Uint8Array(row);
   const rows = Math.floor(out.length / row);
@@ -538,7 +569,7 @@ function applyFilter(r: Reader, data: Uint8Array, name: string, param: Value): U
  */
 class ObjStmIndex {
   private readonly lx: Lexer;
-  private readonly offs = new Map<number, number>();
+  private readonly offs = new Map<number, bigint>();
   private read = 0;
   private done = false;
   private err: unknown;
@@ -550,7 +581,8 @@ class ObjStmIndex {
     this.lx = new Lexer(data, 0, true);
   }
 
-  lookup(id: number): number | undefined {
+  /** Гишүүний offset (Go int64, bigint — /First-тэй int64-ийн wrap-тай нэмнэ). */
+  lookup(id: number): bigint | undefined {
     const hit = this.offs.get(id);
     if (hit !== undefined) return hit;
     if (this.err !== undefined) throw this.err;
@@ -570,7 +602,7 @@ class ObjStmIndex {
         break;
       }
       const idn = idt instanceof PInt ? Number(BigInt.asUintN(32, idt.v)) : 0;
-      const o = offt instanceof PInt ? Number(offt.v) : 0;
+      const o = offt instanceof PInt ? offt.v : 0n;
       if (!this.offs.has(idn)) this.offs.set(idn, o);
       if (idn === id) return o;
     }
@@ -718,8 +750,11 @@ export class Reader {
   }
 
   private readXrefTable(b: Lexer): void {
-    let table: Xref[] = [];
-    this.readXrefTableData(b, table);
+    // Мөрүүдийг сийрэг (дугаар → мөр) цуглуулна: «16777215 1» шиг хэсгийн эхлэл /Size-аар таслахаас өмнө 2^24 мөрийн
+    // массив үүсгэхгүй. Үр дүн нь Go-ийн (digitorus) хүснэгттэй ижил: урт = max(дугаар)+1, /Size-аас их бол /Size.
+    const table = new Map<number, Xref>();
+    const len = { n: 0 };
+    this.readXrefTableData(b, table, len);
     const trailer = b.readObject();
     if (!(trailer instanceof Map)) throw new PdfError("malformed PDF: xref table not followed by trailer dictionary");
     const seen = new Set<number>();
@@ -733,21 +768,23 @@ export class Reader {
       if (off < 0 || off >= this.bytes.length) throw new PdfError("xref Prev буруу");
       const pb = new Lexer(this.bytes, off);
       if (!isKw(pb.readToken(), "xref")) throw new PdfError("malformed PDF: xref Prev does not point to xref");
-      this.readXrefTableData(pb, table);
+      this.readXrefTableData(pb, table, len);
       const t2 = pb.readObject();
       if (!(t2 instanceof Map)) throw new PdfError("malformed PDF: xref Prev table not followed by trailer dictionary");
       prevoff = t2.get("Prev");
     }
     const size = trailer.get("Size");
     if (!(size instanceof PInt)) throw new PdfError("malformed PDF: trailer missing /Size entry");
-    if (Number(size.v) < table.length) table = table.slice(0, Math.max(0, Number(size.v)));
+    const n = Number(size.v) < len.n ? Math.max(0, Number(size.v)) : len.n;
+    const dense: Xref[] = Array.from({ length: n }, ZERO_XREF);
+    for (const [x, e] of table) if (x < n) dense[x] = e;
     this.xrefType = "table";
-    this.xref = table;
+    this.xref = dense;
     this.trailer = trailer;
     this.trailerPtr = NO_PTR;
   }
 
-  private readXrefTableData(b: Lexer, table: Xref[]): void {
+  private readXrefTableData(b: Lexer, table: Map<number, Xref>, len: { n: number }): void {
     for (;;) {
       const tok = b.readToken();
       if (isKw(tok, "trailer")) break;
@@ -764,9 +801,9 @@ export class Reader {
           throw new PdfError("malformed xref table");
         }
         const x = start + i;
-        while (table.length <= x) table.push(ZERO_XREF());
-        if (alloc.k === "n" && table[x]!.offset === 0) {
-          table[x] = { ptr: { id: x, gen: Number(gen.v) & 0xffff }, inStream: false, stream: NO_PTR, offset: Number(off.v) };
+        if (len.n <= x) len.n = x + 1;
+        if (alloc.k === "n" && (table.get(x)?.offset ?? 0) === 0) {
+          table.set(x, { ptr: { id: x, gen: Number(gen.v) & 0xffff }, inStream: false, stream: NO_PTR, offset: Number(off.v) });
         }
       }
     }
@@ -783,6 +820,25 @@ export class Reader {
       return v;
     }
     return new Value(this, parent, x);
+  }
+
+  /**
+   * Энгийн (ObjStm-д биш) xref мөрийн объектыг уншихад лексерийн хэрэглэх байт (`N G obj … endobj`-ийн төгсгөл + түүнийг
+   * таних нэг байт); уншигдахгүй / бүртгэлгүй бол undefined. StreamGuard-ийн шууд бус /Length-ийн хэмжээнд (Go
+   * pdfwork measureLength — уншигчийн уншилт).
+   */
+  objectBytes(ref: PRef): number | undefined {
+    if (ref.id >= this.xref.length) return undefined;
+    const xr = this.xref[ref.id]!;
+    if (xr.ptr.id !== ref.id || xr.ptr.gen !== ref.gen || xr.inStream || xr.offset === 0) return undefined;
+    try {
+      const b = new Lexer(this.bytes, xr.offset);
+      if (!(b.readObject() instanceof ObjDef)) return undefined;
+      return Math.min(b.pos, this.bytes.length) - xr.offset + 1;
+    } catch (e) {
+      if (isOOM(e)) throw e;
+      return undefined;
+    }
   }
 
   private objStmIndex(strm: Value, n: number): ObjStmIndex {
@@ -808,8 +864,11 @@ export class Reader {
         if (strm.kind() !== "stream") throw new PdfError("not a stream");
         if (strm.key("Type").name() !== "ObjStm") throw new PdfError("not an object stream");
         const n = strm.key("N").int64();
-        const first = strm.key("First").int64();
-        if (first === 0) throw new PdfError("missing First");
+        // /First + offset нь Go-ийн уншигч шиг int64 (wrap-тай) — 2^53-аас их утгад ч checkStructure-ийн шалгасан байрлал
+        // (nesting.ts objStmData) уншигдана.
+        const fv = strm.key("First").data;
+        const first = fv instanceof PInt ? fv.v : 0n;
+        if (first === 0n) throw new PdfError("missing First");
         // Толгойг нэг л удаа (хэрэгтэй хүртлээ) уншиж индекслэнэ — гишүүн бүрд stream-ийг дахин задалж толгойг эхнээс нь
         // уншвал n гишүүнтэй ObjStm-д O(n × өгөгдөл). Утга нь өмнөх давталттай ижил: эхний таарсан хос, бүхэл биш id/off
         // → 0, /N эсвэл EOF хүртэл; толгойн алдаа зөвхөн тэр хүртэл олдоогүй гишүүнд. First-id-match (uint32) is the Go
@@ -819,7 +878,9 @@ export class Reader {
         const o = ix.lookup(ptr.id);
         if (o !== undefined) {
           const b = new Lexer(ix.data, 0, true);
-          b.seek(first + o);
+          // Өгөгдлөөс цааш — EOF (өмнөхтэй ижил); сөрөг — PdfError (checkStructure өмнө нь татгалзана).
+          const at = BigInt.asIntN(64, first + o);
+          b.seek(at > BigInt(ix.data.length) ? ix.data.length : Number(at));
           x = asObj(b.readObject()) ?? null;
           break;
         }

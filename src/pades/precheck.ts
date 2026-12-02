@@ -4,6 +4,7 @@ import { TAG, children, oidString, readNode } from "./asn1.js";
 import { fromLatin1 } from "./bytes.js";
 import { parseSignedData, verifySignedData } from "./cms.js";
 import { PdfError, PRef, Reader, Value, type PDict, type PStream } from "./pdf/reader.js";
+import { StreamGuard } from "./pdf/streamguard.js";
 import { checkSignatureFrom, sealCertificate, type Certificate } from "./x509.js";
 
 export const MAX_SIGNATURES = 16;
@@ -246,10 +247,12 @@ export function docIdFromStamps(doc: Uint8Array, verified: Map<number, Prechecke
     else seen.count++;
   }
   let best: { end: number; obj: number; docId: string } | undefined;
+  let guard: StreamGuard | undefined; // one per document (it indexes the xref's object-stream members once)
   for (const [obj, s] of verified) {
     const ws = widgets.get(obj);
     if (!s.seal || ws === undefined || ws.count !== 1) continue;
-    const m = stampMarker(r, ws.first);
+    guard ??= new StreamGuard(r);
+    const m = stampMarker(r, guard, ws.first);
     if (m === undefined) continue;
     let pos = 1;
     for (const o of verified.values()) if (o.end < s.end) pos++;
@@ -260,7 +263,7 @@ export function docIdFromStamps(doc: Uint8Array, verified: Map<number, Prechecke
 }
 
 /** The widget's /AP /N marker (docIdFromStamps); undefined = no marker. Read errors propagate. */
-function stampMarker(r: Reader, w: Value): { docId: string; rev: string } | undefined {
+function stampMarker(r: Reader, guard: StreamGuard, w: Value): { docId: string; rev: string } | undefined {
   const ap = w.key("AP");
   if (ap.kind() !== "dict") return undefined;
   const n = ap.key("N");
@@ -270,6 +273,10 @@ function stampMarker(r: Reader, w: Value): { docId: string; rev: string } | unde
   // absent entry or a direct null counts as no filter — an indirect reference, even to null, is not a candidate.
   n.key("Filter");
   if (st.hdr.has("Filter") && st.hdr.get("Filter") !== null) return undefined;
+  // /Filter is null, so the reader reads only /Length and /DecodeParms: when they point into an object stream, /DecodeParms
+  // holds a reference or a predictor, or /Length is an oversized plain object (StreamGuard, Go pdfwork.StreamGuard), the
+  // stream is not read — the same failure as an unreadable single-widget candidate (prepare → PDF_INVALID, Go readStamp).
+  if (guard.unsafe(n)) throw new PdfError("seal stamp stream header cannot be read safely");
   // Reading the stream resolves its /DecodeParms (Go Value.Reader) — an unloadable one is a read failure of the candidate.
   n.key("DecodeParms");
   // Go io.NewSectionReader(f, offset, /Length): a negative or over-long /Length reads what the file holds.

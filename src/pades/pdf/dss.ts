@@ -5,6 +5,7 @@ import { concat, latin1, toHex } from "../bytes.js";
 import { sha1, sha256 } from "../crypto.js";
 import { Incremental } from "./incremental.js";
 import { PdfError } from "./reader.js";
+import { StreamGuard } from "./streamguard.js";
 import { escapeName, serialize } from "./serialize.js";
 
 export interface DSSData {
@@ -25,6 +26,9 @@ export async function appendDSS(signed: Uint8Array, d: DSSData): Promise<Uint8Ar
   if (!old.isNull() && old.kind() !== "dict") throw new PdfError("/DSS толь биш");
   const known = new Map<string, string>();
   const lists = new Map<string, string[]>();
+  // Толгой нь StreamGuard-ийн дүрмээр аюултай хуучин stream-ийг уншихгүй (Go AppendDSS): заалт хэвээр, зөвхөн агуулгаар
+  // давхардлыг танихгүй — шинэ мөр тусдаа бичигдэнэ (бичсэн байт Go-той ижил).
+  const guard = new StreamGuard(inc.rdr);
   const push = (k: string, ref: string): void => {
     const l = lists.get(k) ?? [];
     l.push(ref);
@@ -37,7 +41,7 @@ export async function appendDSS(signed: Uint8Array, d: DSSData): Promise<Uint8Ar
       const e = arr.index(i);
       const ref = serialize(e, ap.id, 0);
       push(key, ref);
-      if (e.kind() === "stream") {
+      if (e.kind() === "stream" && !guard.unsafe(e)) {
         let data: Uint8Array | undefined;
         try {
           data = e.streamData();

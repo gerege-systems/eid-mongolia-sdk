@@ -41,6 +41,14 @@ function classicPDF(body: string): Uint8Array {
   return new Uint8Array(Buffer.from(s, "latin1"));
 }
 
+/** classicPDF("<< >>"), obj 2-ын xref мөрийн offset-ийг `off`-оор сольсон (сөрөг / файлаас цааш). */
+function badOffsetPDF(off: string): Uint8Array {
+  const s = Buffer.from(classicPDF("<< >>")).toString("latin1");
+  const rows = [...s.matchAll(/\d{10} 00000 n \n/g)];
+  const last = rows[rows.length - 1]!;
+  return new Uint8Array(Buffer.from(s.slice(0, last.index) + `${off} 00000 n \n` + s.slice(last.index! + last[0].length), "latin1"));
+}
+
 const WORKER = `
 const { parentPort, workerData } = require("node:worker_threads");
 (async () => {
@@ -86,6 +94,10 @@ for (const [name, doc] of [
   ["ObjStm хаагдаагүй массив", objStmPDF("[1")],
   ["ObjStm хаагдаагүй literal мөр", objStmPDF("(abc")],
   ["ObjStm хаагдаагүй hex мөр", objStmPDF("<0a")],
+  // Lexer сөрөг байрлалаас уншиж ахихгүй давталтад санах ой дуустал (Node fatal) — одоо PdfError.
+  ["xref сөрөг offset (int64 min)", badOffsetPDF("-9223372036854775808")],
+  ["xref сөрөг offset", badOffsetPDF("-1")],
+  ["xref файлаас цааш offset", badOffsetPDF("9223372036854775807")],
 ] as const) {
   for (const mode of ["validate", "prepare"] as const) {
     test(`lexer давталт: ${name} → PDF_INVALID (${mode})`, async () => {

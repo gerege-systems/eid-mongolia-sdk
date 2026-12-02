@@ -951,7 +951,7 @@ try {
   the chain (national 01 → 02/03 → 04/05), KU/EKU, validity (at the timestamp's time), the RFC 3161 token, revisions AFTER the signature
   (any change other than eID's signature/LTV → `modified_after_signing`), the visible signature (APPEARANCE_SPEC §5), `ltv`,
   `certificate_level` (qcStatements: QUALIFIED/QSCD, otherwise ADVANCED).
-- Revocation (for certificates issued by eID's 04/05): online — the AIA OCSP, otherwise the CDP CRL (`fetch` + AbortSignal; in the browser
+- Revocation (for certificates issued by eID's 04/05): online — the AIA OCSP (an `unknown` answer counts as no answer), otherwise the CDP CRL (`fetch` + AbortSignal; in the browser
   `http://ocsp.|crl.eidmongolia.mn` → https, CORS `*`); with no response, or with `offline: true`, the document's DSS. If neither →
   `revocation_unavailable`. Only the certificate's serial (the OCSP request) goes over the network.
 - Revocation evidence rules (0.21.0, the same as Go v0.7.2, golden validate v4): the OCSP is for THIS certificate (CertID =
@@ -960,12 +960,30 @@ try {
   thisUpdate…nextUpdate covers the check time (check time = the trusted timestamp's time, otherwise `time`/now).
   Otherwise it is not counted → `revocation_unavailable`. An issuer-signed "revoked" (OCSP or CRL, online or DSS)
   always overrides a "good". **Some documents that were `valid` before are now `indeterminate` or `invalid`.**
+- CRL scope, OCSP responder, TSA (validate corpus v16, Go v0.33.0): a CRL must cover the certificate (RFC 5280 §6.3.3) —
+  the issuer has `cRLSign`; Issuing Distribution Point `onlyContainsUserCerts`/`onlyContainsCACerts` match the
+  certificate type and a distributionPoint name matches the certificate's CDP; indirect CRLs and unknown critical (CRL or
+  entry) extensions → not counted; delta CRLs, `onlySomeReasons` and a reasons-limited distribution point of the
+  certificate's CDP → "revoked" evidence only, never "good". An OCSP response is signed by the issuer itself or by its
+  delegated responder: issued by that CA, `id-kp-OCSPSigning`, `id-pkix-ocsp-nocheck` (stricter than RFC 6960: a
+  responder without nocheck is not used; without other evidence the result is `revocation_unavailable`), valid at the
+  response's producedAt. The timestamp's TSA certificate is checked from the same sources (online → DSS, at genTime, any
+  issuer): revoked AFTER genTime with `affiliationChanged`/`superseded`/`cessationOfOperation` → the timestamp stays
+  trusted (RFC 3161 §4 — a retired TSA); at/before genTime, or `keyCompromise`/`cACompromise`/unspecified/no reason →
+  not trusted (`timestamp_invalid`, checked at the current time); undetermined → `revocation_unavailable`. A DSS stream
+  whose `/Length`, `/Filter` or `/DecodeParms` points into an object stream, whose `/Filter`/`/DecodeParms` holds a
+  reference, that uses a decode predictor, or whose indirect `/Length` object is larger than 4 KiB is not read (absent
+  evidence); `prepare` treats such a seal stamp stream as unreadable (`PDF_INVALID`).
 - Untrusted PDF: before parsing, array/dictionary nesting > 256 → `PDF_INVALID` (`prepare` too; `complete` —
   `STATE_INVALID`). It is only one layer of defence — limit the size (≤ 10 MiB) and the time.
 - **Hardening limits (validate corpus v14).** Before parsing: at most 128 xref sections (trailers + xref streams), every
   xref stream row width `/W` 0…8 bytes each and > 0 in total, `/Index` start + count ≤ 2^21 and ≤ 2^21 rows over all xref
   streams, xref/object streams with a single filter, decompressed xref + object streams ≤ 32 MiB together, object-stream
-  member lookups (header pairs × decompressed length, summed) ≤ 1 GiB → otherwise `PDF_INVALID`. Per signature: ≤ 32
+  member lookups — since corpus v16: Σ pairs² ≤ 2^25 and Σ (decoded bytes to reach each member + 32 × compressed bytes)
+  ≤ 2^33 and Σ pairs × max(decoded, compressed length) ≤ 2^30 (a single object stream ≤ 5 792 members), no `/Extends` on
+  `/Type /ObjStm` streams referenced by the xref; a `/DecodeParms` `/Columns` in any stream a direct integer 1…2^20
+  (xref streams 1…64) and no reference in `/Predictor`, `/Columns` or a `/DecodeParms` array element → otherwise
+  `PDF_INVALID`. Per signature: ≤ 32
   certificates in the CMS (and in the timestamp token), RSA modulus ≤ 8192 bits, exponent ≤ 2^32−1, certificate/TSTInfo
   serial ≤ 160 bits → otherwise `malformed_signature` (the timestamp → `timestamp_invalid`). DSS: ≤ 64 items per array,
   ≤ 1 MiB each, ≤ 8 MiB decoded in total, a stream referenced twice in one array is read once; each OCSP/CRL is parsed and
@@ -975,7 +993,7 @@ try {
   integrity holds (its stamp's `/Name` is not compared with its certificate's name — the eID desktop client writes the
   Cyrillic portal name there and `signerName` may set any name; `signer_name` always comes from the certificate);
   `platform_attested` is never reported for a document modified after signing.
-  The same in Go `pades.ValidatePDF` (golden validate v15). TS only: an OID longer than 128 bytes or with an arc over 63
+  The same in Go `pades.ValidatePDF` (golden validate v16). TS only: an OID longer than 128 bytes or with an arc over 63
   bits is a parse error (it was quadratic); RSA-PSS certificate/CRL/OCSP signatures need SHA-256/384/512 with the same
   MGF1 hash and salt = hash length (like Go `crypto/x509`); the PDF reader indexes an object stream once, caps `/Prev`
   chains at 128 sections, xref stream rows at max(`/Size`, 2^21) and inflation at 256 MiB per document. Every
