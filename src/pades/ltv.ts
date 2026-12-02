@@ -179,7 +179,14 @@ export async function parseOCSP(der: Uint8Array, serial: bigint | undefined, iss
       if (h.end === st.value.length) throw new Error("asn1: explicit tag has no child");
       if (h.cls === 2 && h.tag === 0 && (h.length === 0 || h.compound)) {
         if (h.length === 0) throw new Error("asn1: zero length explicit tag was not an asn1.Flag");
-        revocationReason = derEnum(expect(readNode(readNode(st.value, p).value, 0), TAG.ENUMERATED, "CRLReason").value, 32);
+        // Inner header read right after the [0] header, against the whole RevokedInfo (the wrapper's length is not used,
+        // asn1.go:793); not a primitive universal ENUMERATED = absent reason (:880-889, setDefaultValue); content must fit
+        // in the RevokedInfo (:891 "data truncated").
+        const ih = goTagAndLength(st.value, h.end);
+        if (ih.cls === 0 && ih.tag === TAG.ENUMERATED && !ih.compound) {
+          if (ih.end + ih.length > st.value.length) throw new Error("asn1: data truncated");
+          revocationReason = derEnum(st.value.subarray(ih.end, ih.end + ih.length), 32);
+        }
       }
     }
   }

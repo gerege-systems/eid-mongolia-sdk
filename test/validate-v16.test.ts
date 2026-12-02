@@ -482,6 +482,14 @@ test("OCSP revoked status: the element after revocationTime is read as Go's Reas
   // A primitive [0] with content is not the explicit Reason: absent (0), the rest ignored.
   const prim = await I.parseOCSP(ocspRevoked([t, I.tlv(0x80, Uint8Array.of(4))]), 7n, undefined);
   assert.deepEqual([prim.status, prim.revocationReason], ["revoked", 0]);
+  // Inside a matched [0], Go reads the inner element against the whole RevokedInfo (asn1.go:793, :880-891).
+  const raw = (...x: number[]) => Uint8Array.from(x);
+  const inner = await I.parseOCSP(ocspRevoked([t, raw(0xa0, 0x03, 0x02, 0x01, 0x04)]), 7n, undefined); // INTEGER: absent
+  assert.deepEqual([inner.status, inner.revocationReason], ["revoked", 0]);
+  const past = await I.parseOCSP(ocspRevoked([t, raw(0xa0, 0x05, 0x0a, 0x01, 0x04)]), 7n, undefined); // wrapper past data
+  assert.equal(past.revocationReason, 4);
+  const over = await I.parseOCSP(ocspRevoked([t, raw(0xa0, 0x01, 0x0a, 0x01, 0x04)]), 7n, undefined); // overruns wrapper
+  assert.equal(over.revocationReason, 4);
 });
 
 /** An unsigned CRL (parseCRL checks no signature) with one entry: serial 7, then the given extra elements. */

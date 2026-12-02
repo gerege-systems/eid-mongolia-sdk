@@ -60,7 +60,8 @@ Reader hardening found while porting:
   that is negative, not a safe integer or beyond the file is now a `PdfError` (`PDF_INVALID`; Go fails to load such an
   object). The validate parser and the structure / content scanners only read within bounds and were not affected.
 - OCSP `revoked` status: the element after `revocationTime` is read as Go's `encoding/asn1` reads the reason field — a
-  zero-length `[0]`, or an element header that ends the `RevokedInfo`, rejects the response. OCSP responses with more
+  zero-length `[0]`, or an element header that ends the `RevokedInfo`, rejects the response; inside `[0]` a value that is not
+  an ENUMERATED is an absent reason and the wrapper's length is not used, as in Go. OCSP responses with more
   than one certificate are still accepted (the first is used, as in Go).
 - The structure check no longer re-scans an object stream's first member once per non-integer offset (Go `firstDone`), so
   such a document is not rejected for running out of scan budget where Go accepts it.
