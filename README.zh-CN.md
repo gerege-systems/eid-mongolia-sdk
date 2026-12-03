@@ -924,8 +924,8 @@ if (info.enabled) {
 
 ## 3g. 验证已签名的 PDF——`@gerege-systems/eid-mongolia-sdk/validate`（0.20.0）
 
-**在浏览器或 Node 内**验证 PDF——文件不会发往任何地方。规则与 CA 公共验证器（`/v3/validate/pdf`，
-Go SDK `pades.ValidatePDF`）相同，JSON 报告相同（snake_case）；三者共用同一套 conformance 套件。
+**在浏览器或 Node 内**验证 PDF——文件不会发往任何地方。规则与
+Go SDK `pades.ValidatePDF` 相同，JSON 报告相同（snake_case）；三者共用同一套 conformance 套件。
 
 ```ts
 import { validatePdf, ValidatePdfError } from "@gerege-systems/eid-mongolia-sdk/validate";
@@ -990,9 +990,8 @@ try {
   相同）；PDF 读取器对 object stream 只建立一次索引，`/Prev` 链上限 128 段，xref stream 行数上限 max(`/Size`, 2^21)，每个文档
   解压上限 256 MiB。提取阶段的所有错误均为 `PDF_INVALID`；内存耗尽的 `RangeError` 会继续抛出，绝不作为结果返回。
 - 选项：`roots`、`intermediates`、`issuers`（DER，测试用）、`time`、`offline`、`fetch`、`signal`。
-- `key_medium`——仅来自证书：带 qcStatements 的公民 SIGN → `phone`，其他为 `unknown`。CA（`POST /v3/validate/pdf`）
-  根据自己的登记确定 `token`，以及 eID 签发的组织印章的 `server_software` / `server_hsm`（密钥位于
-  服务器一侧；这并不声明其为 QSCD）——类型（`SignatureReport["key_medium"]`，0.45.0）有五个取值。`session_id`、`doc_id`、`on_behalf_of_*` 来自 CA 的登记——本地报告中没有。
+- `key_medium`——仅来自证书：带 qcStatements 的公民 SIGN → `phone`，其他为 `unknown`。`token`，以及 eID 签发的组织印章的 `server_software` / `server_hsm`（密钥位于
+  服务器一侧；这并不声明其为 QSCD）仅来自 eID 的登记，本地报告中不会出现——类型（`SignatureReport["key_medium"]`，0.45.0）有五个取值。`session_id`、`doc_id`、`on_behalf_of_*` 本地报告中没有。
 - 浏览器 bundle（压缩后）：约 253 KB，gzip 约 137 KB（`npm run size:validate`，限制 300 KB）。
 
 ## 3h. “我的 QR”——当面验证（`eid.qr`，0.37.0）
@@ -1064,7 +1063,7 @@ writeFileSync("sealed.pdf", done.pdf); // PAdES-BASELINE-LT, 带有组织印章
 - **必须包含 RFC 3161 时间戳**（eID TSA，`complete.tsaUrl`）：若无法连接 TSA，则返回 `TSA_UNAVAILABLE`，绝不
   返回没有时间戳的文件；OCSP/CRL + DSS → B-LT。不添加验证页；在 `/verify/{docId}` 登记印章——见下文
   “在 CA 登记印章”。
-- 验证器（`validatePdf`，CA 的 `/v3/validate/pdf`）会将此签名归类为 `certificate.usage: "seal"`——请向用户
+- 验证器（`validatePdf`）会将此签名归类为 `certificate.usage: "seal"`——请向用户
   显示为“组织印章”。
 - **可见的印章图章——`sealPdf` 的默认行为已更改**（APPEARANCE_SPEC.md §6.4，与 Go 的 `SealPDF` 相同）：
   `sealPdf` 默认让图章**可见**——位于文档最后一页（不是 eID verify 页）的右下角，220 × 64 pt
@@ -1078,8 +1077,8 @@ writeFileSync("sealed.pdf", done.pdf); // PAdES-BASELINE-LT, 带有组织印章
   "Sealed with eID Mongolia"、日期），不要求 `docId`，没有 45 pt 的最小高度（220 × 64 pt 下 f = 11）；其他证书 →
   公民图章（不变）。位置和 `suggestPlacement` 与公民相同。自本版本起 `validatePdf` 会根据证书重新生成图章
   并比对——若证书/图章不一致，则之前的签名会变为 `modified_after_signing`。**注意：**
-  未实现 §6.3 的验证器（在 CA 的 `/v3/validate/pdf` 更新之前，以及本 SDK 的更早版本）会将带有印章
-  图章的 revision 视为对之前签名的修改——在 CA validator 发布 §6.3 之前，不要为 RP 生成可见印章
+  未实现 §6.3 的验证器（本 SDK 的更早版本）会将带有印章
+  图章的 revision 视为对之前签名的修改——若 RP 的验证器不支持 §6.3，不要为其生成可见印章
  （`invisible: true`）。
 - **带 QR 的印章图章（APPEARANCE_SPEC.md §6.5，golden v13）——仅限验证器。** 自本版本起，`validatePdf`
   也接受带 QR 的印章图章：若 e-Seal 证书的 form stream 以 `/EIDVerify` 开头，则按与公民图章相同的

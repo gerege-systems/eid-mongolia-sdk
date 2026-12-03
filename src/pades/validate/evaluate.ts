@@ -94,7 +94,7 @@ export interface SignatureReport {
   /**
    * Зурагчийн түлхүүрийн байршил (CA !377): "token" (USB токен) | "phone" (eID апп) | "server_software" | "server_hsm"
    * (eID-ийн олгосон байгууллагын тамга: түлхүүр сервер талд — программын түлхүүр / HSM; QSCD гэсэн мэдэгдэл биш; CA
-   * 2026-11-12) | "unknown". Сервер талын хоёр утгыг зөвхөн CA (`POST /v3/validate/pdf`) бүртгэлээсээ тавина — локал
+   * 2026-11-12) | "unknown". Сервер талын хоёр утга ба "token" зөвхөн eID-ийн бүртгэлд байна — локал
    * `validatePdf` "phone" | "unknown" л буцаана.
    */
   key_medium: "token" | "phone" | "server_software" | "server_hsm" | "unknown";
