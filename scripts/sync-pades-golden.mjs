@@ -16,14 +16,15 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const GO_SDK_REPO = "https://github.com/gerege-systems/eid-mongolia-sdk-go";
-// validate corpus v16 — Go v0.33.0 = 571b39d51b7e (CRL scope, delegated OCSP responders, TSA revocation, OCSP unknown
+// validate corpus v17 — Go main 37fe99c99f36 (merge of Go #90: self-referencing object streams, predictor/xref
+// parameters, many references to one member; 124 cases, earlier cases and golden unchanged). v16 — Go v0.33.0 = 571b39d51b7e (CRL scope, delegated OCSP responders, TSA revocation, OCSP unknown
 // fallback, DSS stream-header guard, predictor /Columns caps, object-stream work bounds; 112 cases, earlier cases and
 // golden unchanged). v15 — Go main 9f6839060115 (merge of Go #78: the stamp /Name is not compared with the certificate
 // name; only later-stamp-name-mismatch's expected report changed). v14 = Go PR 76 head 15921a09ecdb (main 222acbd6e769;
 // golden-д өөрчлөлтгүй, зөвхөн pades/testdata/validate). Өмнөх: Go v0.31.0 (tag = merge commit
 // 67e05f1ac750; golden v13: seal stamp with QR, APPEARANCE_SPEC.md §6.5/§6.6 — #68 + #69 docIDFromStamps parity).
 // v12 = 692dffa55035 (Go #65), v11 = d5a68ae90582 (Go #61).
-export const GO_SDK_COMMIT = "571b39d51b7e7104d067a4cce3263cfd6358fd9e";
+export const GO_SDK_COMMIT = "37fe99c99f3602339f44ce445c9eecc4b4010c22";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const check = process.argv.includes("--check");
