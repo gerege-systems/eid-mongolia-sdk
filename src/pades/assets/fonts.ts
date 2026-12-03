@@ -1,4 +1,4 @@
-// ҮҮСГЭСЭН ФАЙЛ — бүү зас. scripts/sync-pades-golden.mjs (Go reference 571b39d51b7e pades/assets/fonts).
+// ҮҮСГЭСЭН ФАЙЛ — бүү зас. scripts/sync-pades-golden.mjs (Go reference 37fe99c99f36 pades/assets/fonts).
 // Noto Sans Regular/Bold (subset), SIL OFL 1.1 — ./OFL.txt. stream = FontFile2-ийн байт (zlib, тогтмол), base64.
 
 export interface FontAsset {
