@@ -925,8 +925,8 @@ if (info.enabled) {
 
 ## 3g. Гарын үсэгтэй PDF шалгах — `@gerege-systems/eid-mongolia-sdk/validate` (0.20.0)
 
-PDF-ийг **хөтөч эсвэл Node дотор** шалгана — файл хаашаа ч илгээгдэхгүй. CA-ийн нийтийн шалгагчийн (`/v3/validate/pdf`,
-Go SDK `pades.ValidatePDF`) дүрэм, ижил JSON тайлан (snake_case); conformance багц нь гурвууланд нэг.
+PDF-ийг **хөтөч эсвэл Node дотор** шалгана — файл хаашаа ч илгээгдэхгүй. Go SDK `pades.ValidatePDF`-тэй ижил дүрэм,
+ижил JSON тайлан (snake_case); conformance багц нь гурвууланд нэг.
 
 ```ts
 import { validatePdf, ValidatePdfError } from "@gerege-systems/eid-mongolia-sdk/validate";
@@ -996,9 +996,9 @@ try {
   мөрийг max(`/Size`, 2^21)-ээр, задлалтыг баримтад 256 MiB-ээр хязгаарлана. Задлах үе шатны алдаа бүр `PDF_INVALID`; санах ой
   дууссан `RangeError` дамжина — тайлан болгохгүй.
 - Options: `roots`, `intermediates`, `issuers` (DER, тест), `time`, `offline`, `fetch`, `signal`.
-- `key_medium` — гэрчилгээнээс л: qcStatements-тэй иргэний SIGN → `phone`, бусад `unknown`. CA (`POST /v3/validate/pdf`)
-  өөрийн бүртгэлээс `token`, мөн eID-ийн олгосон байгууллагын тамганд `server_software` / `server_hsm`-ийг (түлхүүр сервер
-  талд; QSCD гэсэн мэдэгдэл биш) тогтооно — төрөл (`SignatureReport["key_medium"]`, 0.45.0) таван утгатай. `session_id`, `doc_id`, `on_behalf_of_*` нь CA-ийн бүртгэлээс — локал тайланд байхгүй.
+- `key_medium` — гэрчилгээнээс л: qcStatements-тэй иргэний SIGN → `phone`, бусад `unknown`. eID-ийн
+  бүртгэлээс л тогтоогддог `token`, мөн eID-ийн олгосон байгууллагын тамганы `server_software` / `server_hsm` (түлхүүр сервер
+  талд; QSCD гэсэн мэдэгдэл биш) локал тайланд гарахгүй — төрөл (`SignatureReport["key_medium"]`, 0.45.0) таван утгатай. `session_id`, `doc_id`, `on_behalf_of_*` локал тайланд байхгүй.
 - Хөтчийн bundle (минифай): ~253 KB, gzip ~137 KB (`npm run size:validate`, хязгаар 300 KB).
 
 ## 3h. «Миний QR» — биечлэн шалгах (`eid.qr`, 0.37.0)
@@ -1071,7 +1071,7 @@ writeFileSync("sealed.pdf", done.pdf); // PAdES-BASELINE-LT, байгуулла�
 - **RFC 3161 timestamp заавал** (eID TSA, `complete.tsaUrl`): TSA хүрэхгүй бол `TSA_UNAVAILABLE`, цагийн тэмдэггүй файл
   буцаахгүй; OCSP/CRL + DSS → B-LT. Баталгаажуулалтын хуудас нэмэхгүй; `/verify/{docId}`-д
   тамганы бүртгэл — доорх «Тамгыг CA-д бүртгэх».
-- Шалгагч (`validatePdf`, CA `/v3/validate/pdf`) энэ гарын үсгийг `certificate.usage: "seal"` гэж ангилна — хэрэглэгчид
+- Шалгагч (`validatePdf`) энэ гарын үсгийг `certificate.usage: "seal"` гэж ангилна — хэрэглэгчид
   «Байгууллагын тамга» гэж харуулна уу.
 - **Харагдах тамганы дардас — `sealPdf`-ийн анхдагч ӨӨРЧЛӨГДСӨН** (APPEARANCE_SPEC.md §6.4, Go `SealPDF`-тэй ижил):
   `sealPdf` анхдагчаар дардас ХАРАГДАНА — баримтын сүүлийн (eID verify биш) хуудасны баруун доод буланд 220 × 64 pt
@@ -1085,8 +1085,8 @@ writeFileSync("sealed.pdf", done.pdf); // PAdES-BASELINE-LT, байгуулла�
   "Sealed with eID Mongolia", огноо), `docId` шаардахгүй, 45 pt-ийн доод өндөр үгүй (220 × 64 pt-д f = 11); бусад cert →
   иргэний дардас (өөрчлөгдөөгүй). Байршил, `suggestPlacement` нь иргэнийхтэй ижил. `validatePdf` (энэ хувилбараас) дардсыг
   гэрчилгээгээр нь дахин үүсгэж тулгана — гэрчилгээ/дардас зөрвөл өмнөх гарын үсгүүд `modified_after_signing`. **Анхаар:**
-  §6.3-ийг хэрэгжүүлээгүй шалгагч (CA `/v3/validate/pdf` шинэчлэгдэх хүртэл, энэ SDK-ийн өмнөх хувилбарууд) тамганы
-  дардастай revision-ийг өмнөх гарын үсгийн өөрчлөлт гэж үзнэ — CA validator §6.3-ийг гаргах хүртэл RP-д харагдах тамга
+  §6.3-ийг хэрэгжүүлээгүй шалгагч (энэ SDK-ийн өмнөх хувилбарууд) тамганы
+  дардастай revision-ийг өмнөх гарын үсгийн өөрчлөлт гэж үзнэ — RP-ийн шалгагч §6.3-ийг дэмжихгүй бол харагдах тамга
   бүү гарга (`invisible: true`).
 - **QR-тэй тамганы дардас (APPEARANCE_SPEC.md §6.5, golden v13) — зөвхөн шалгагчид.** Энэ хувилбараас `validatePdf`
   QR-тэй тамганы дардсыг ч хүлээн авна: e-Seal гэрчилгээний form stream `/EIDVerify`-ээр эхэлбэл иргэний дардастай

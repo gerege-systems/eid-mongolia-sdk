@@ -1,5 +1,5 @@
 // `@gerege-systems/eid-mongolia-sdk/validate` — гарын үсэгтэй PDF-ийг хөтөч эсвэл Node дотор (файлыг серверт илгээлгүй)
-// шалгах. CA-ийн /v3/validate/pdf (Go SDK pades.ValidatePDF)-тэй ижил дүрэм, ижил JSON тайлан.
+// шалгах. Go SDK pades.ValidatePDF-тэй ижил дүрэм, ижил JSON тайлан.
 
 import { EidError } from "./errors.js";
 import { NATIONAL_ROOT, INTERMEDIATES, EID_ISSUERS } from "./pades/assets/chain.js";
@@ -73,8 +73,8 @@ const embedded = (b64: string[]): Certificate[] => b64.map((x) => parseCertifica
  * PDF доторх бүх PAdES/CMS гарын үсгийг шалгана: ByteRange/messageDigest-ийн бүрэн бүтэн байдал, CMS гарын үсэг, гинж
  * (үндэсний Root CA хүртэл), KU/EKU, хугацаа, RFC 3161 цагийн тэмдэг, гарын үсгийн дараах revision
  * (modified_after_signing; харагдах гарын үсэг — APPEARANCE_SPEC §5), LTV, гэрчилгээний түвшин (certificate_level).
- * Тайлан нь CA-ийн `/v3/validate/pdf`-ийн JSON (snake_case) — `session_id` / `doc_id` / `on_behalf_of_*` (CA-ийн
- * бүртгэлээс) байхгүй.
+ * Тайлан нь JSON (snake_case; Go SDK-ийн тайлантай ижил) — `session_id` / `doc_id` / `on_behalf_of_*` (eID-ийн
+ * бүртгэлийн талбар) байхгүй.
  */
 export async function validatePdf(pdf: Uint8Array | ArrayBuffer, opts: ValidatePdfOptions = {}): Promise<PdfReport> {
   const doc = pdf instanceof Uint8Array ? pdf : new Uint8Array(pdf);

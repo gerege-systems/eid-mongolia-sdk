@@ -925,8 +925,8 @@ if (info.enabled) {
 
 ## 3g. Verifying a signed PDF — `@gerege-systems/eid-mongolia-sdk/validate` (0.20.0)
 
-Verifies the PDF **inside the browser or Node** — the file is not sent anywhere. The rules of the CA's public verifier (`/v3/validate/pdf`,
-Go SDK `pades.ValidatePDF`), the same JSON report (snake_case); the conformance suite is one across all three.
+Verifies the PDF **inside the browser or Node** — the file is not sent anywhere. The same rules as
+Go SDK `pades.ValidatePDF`, the same JSON report (snake_case); the conformance suite is one across all three.
 
 ```ts
 import { validatePdf, ValidatePdfError } from "@gerege-systems/eid-mongolia-sdk/validate";
@@ -999,9 +999,9 @@ try {
   chains at 128 sections, xref stream rows at max(`/Size`, 2^21) and inflation at 256 MiB per document. Every
   extraction error is `PDF_INVALID`; an out-of-memory `RangeError` is rethrown, never reported as a result.
 - Options: `roots`, `intermediates`, `issuers` (DER, for tests), `time`, `offline`, `fetch`, `signal`.
-- `key_medium` — from the certificate only: a citizen SIGN with qcStatements → `phone`, otherwise `unknown`. The CA (`POST /v3/validate/pdf`)
-  determines `token` from its own registry, and `server_software` / `server_hsm` for organizational seals issued by eID (the key is on
-  the server side; this is not a claim of QSCD) — the type (`SignatureReport["key_medium"]`, 0.45.0) has five values. `session_id`, `doc_id`, `on_behalf_of_*` come from the CA's registry — they are not in the local report.
+- `key_medium` — from the certificate only: a citizen SIGN with qcStatements → `phone`, otherwise `unknown`. The values
+  `token`, and `server_software` / `server_hsm` for organizational seals issued by eID (the key is on
+  the server side; this is not a claim of QSCD), come only from eID's registry and do not appear in the local report — the type (`SignatureReport["key_medium"]`, 0.45.0) has five values. `session_id`, `doc_id`, `on_behalf_of_*` are not in the local report.
 - Browser bundle (minified): ~253 KB, gzip ~137 KB (`npm run size:validate`, limit 300 KB).
 
 ## 3h. "My QR" — in-person verification (`eid.qr`, 0.37.0)
@@ -1073,7 +1073,7 @@ writeFileSync("sealed.pdf", done.pdf); // PAdES-BASELINE-LT, with the organizati
 - **An RFC 3161 timestamp is required** (the eID TSA, `complete.tsaUrl`): if the TSA is unreachable, `TSA_UNAVAILABLE`, and a file
   without a timestamp is never returned; OCSP/CRL + DSS → B-LT. No verification page is added; registering the seal on
   `/verify/{docId}` — see «Registering the seal» below.
-- The verifier (`validatePdf`, the CA's `/v3/validate/pdf`) classifies this signature as `certificate.usage: "seal"` — show it to users
+- The verifier (`validatePdf`) classifies this signature as `certificate.usage: "seal"` — show it to users
   as an "Organization seal".
 - **The visible seal stamp — `sealPdf`'s default CHANGED** (APPEARANCE_SPEC.md §6.4, the same as Go's `SealPDF`):
   by default `sealPdf` makes the stamp VISIBLE — in the bottom-right corner of the document's last (not the eID verify) page, 220 × 64 pt
@@ -1087,8 +1087,8 @@ writeFileSync("sealed.pdf", done.pdf); // PAdES-BASELINE-LT, with the organizati
   "Sealed with eID Mongolia", date), no `docId` required, no 45 pt minimum height (f = 11 at 220 × 64 pt); any other cert →
   the citizen stamp (unchanged). The placement and `suggestPlacement` are the same as for a citizen. From this version `validatePdf` regenerates the stamp
   from the certificate and compares — if the certificate/stamp disagree, the earlier signatures become `modified_after_signing`. **Note:**
-  a verifier that has not implemented §6.3 (until the CA's `/v3/validate/pdf` is updated, and earlier versions of this SDK) treats a revision with a seal
-  stamp as a modification of the earlier signature — until the CA validator ships §6.3, do not produce a visible seal for an RP
+  a verifier that has not implemented §6.3 (earlier versions of this SDK) treats a revision with a seal
+  stamp as a modification of the earlier signature — if the RP's verifier does not support §6.3, do not produce a visible seal for it
   (`invisible: true`).
 - **A seal stamp with a QR (APPEARANCE_SPEC.md §6.5, golden v13) — verifier only.** From this version `validatePdf`
   also accepts a seal stamp with a QR: if the e-Seal certificate's form stream starts with `/EIDVerify`, it is regenerated and compared with the same

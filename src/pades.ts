@@ -937,10 +937,10 @@ export interface PadesSealOptions {
 /**
  * PDF-ийг байгууллагын цахим тамгаар (e-Seal) тамгална: тамганы гэрчилгээ (`GET /seal/certificate/{orgEtsi}`) →
  * {@link prepare} → 32 байт DTBS-ийг `POST /seal/{orgEtsi}`-ээр (SHA-256) тамгалуулна → {@link complete} (TSA + OCSP/CRL +
- * DSS) → PAdES-BASELINE-LT. PDF eID руу очихгүй. Шалгагчид (CA `/v3/validate/pdf`, `validatePdf`) энэ гарын үсгийг
+ * DSS) → PAdES-BASELINE-LT. PDF eID руу очихгүй. Шалгагчид (`validatePdf`, Go `pades.ValidatePDF`) энэ гарын үсгийг
  * `usage: "seal"` (байгууллагын тамга) гэж ангилна. Go `pades.SealPDF`-тэй ижил. Анхдагчаар дардас харагдана
- * ({@link PadesSealOptions}); эцсийн байршил `placement`-д. Тамганы дардсыг таньдаггүй шалгагчид (APPEARANCE_SPEC.md §6.3
- * хэрэгжүүлэхээс өмнөх CA `/v3/validate/pdf`, энэ SDK-ийн өмнөх хувилбарууд) өмнөх гарын үсгийг modified гэж мэдээлнэ —
+ * ({@link PadesSealOptions}); эцсийн байршил `placement`-д. Тамганы дардсыг таньдаггүй шалгагчид (APPEARANCE_SPEC.md §6.3-ийг
+ * хэрэгжүүлээгүй, жишээ нь энэ SDK-ийн өмнөх хувилбарууд) өмнөх гарын үсгийг modified гэж мэдээлнэ —
  * тэдгээр шинэчлэгдэх хүртэл `invisible: true` ашиглана уу.
  *
  * CA-ийн `/verify/{docId}`-д бүртгэх: `eid.seal.registerSealedPdf(orgEtsi, done.sealRegistration)` (7 хоногийн дотор, тамгалсан RP
