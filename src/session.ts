@@ -3,6 +3,7 @@
 // болтол давтаж, эцсийн SessionResult-ыг буцаана.
 
 import { RP_ROUTES, routePath } from "./contract.js";
+import { ApiError, NetworkError } from "./errors.js";
 import type { Http } from "./http.js";
 import type {
   OrgResult,
@@ -27,6 +28,23 @@ export const DEFAULT_MAX_WAIT_MS = 600_000;
 export const WAIT_GRACE_MS = 15_000;
 /** Discovery-г татах хугацааны дээд хязгаар (мс) — унавал нөөц утга. */
 const DISCOVERY_TIMEOUT_MS = 5_000;
+/**
+ * waitForResult-ийн түр алдааны (сүлжээ, timeout, HTTP 5xx) дараах хүлээлт (мс): min(POLL_RETRY_MAX_MS,
+ * POLL_RETRY_BASE_MS·2^(n−1)), jitter-тэй [½, 1]·d (Go / .NET / Java SDK-тэй ижил).
+ */
+const POLL_RETRY_BASE_MS = 500;
+const POLL_RETRY_MAX_MS = 5_000;
+
+/** Long-poll-ийн түр алдаа: сүлжээ / timeout эсвэл HTTP 5xx (502/503/504 — CA HA-ийн instance солигдох). */
+function retryablePollError(e: unknown): boolean {
+  return e instanceof NetworkError || (e instanceof ApiError && e.status >= 500);
+}
+
+/** n дахь дараалсан алдааны дараах хүлээлт (мс): d = min(5 с, 0.5 с·2^(n−1)), [d/2, d]-д jitter. */
+function pollBackoffMs(n: number): number {
+  const d = Math.min(POLL_RETRY_MAX_MS, POLL_RETRY_BASE_MS * 2 ** Math.min(n - 1, 16));
+  return d / 2 + Math.random() * (d / 2);
+}
 
 function asRecord(v: unknown): Record<string, unknown> {
   return v && typeof v === "object" ? (v as Record<string, unknown>) : {};
@@ -163,6 +181,10 @@ export class SessionApi {
    * тэр нь ч мэдэгдэхгүй бол {@link DEFAULT_MAX_WAIT_MS}. `maxWaitMs` өгвөл түүнийг л дагана. CA хугацаа дууссан
    * session-ийг COMPLETE/TIMEOUT болгодог тул ердийн үед тэр үр дүн ирнэ; хугацаа дуустал COMPLETE болоогүй бол сүүлчийн
    * (RUNNING) үр дүнг буцаана — дуудагч endResult==null-ийг TIMEOUT мэт боловсруулна.
+   *
+   * Long-poll тасарвал (CA-ийн HA: холболтын ард instance солигдох) — {@link NetworkError} (сүлжээ, timeout) эсвэл HTTP
+   * 5xx {@link ApiError} — poll-ийг exponential backoff + jitter-тэйгээр (0.5 с-ээс 5 с хүртэл) дахин хийнэ; хүлээлт
+   * дуусах мөчөөс хэтрэх бол сүүлчийн алдааг шиднэ. 4xx (404 session алга, 401/403, 400) болон бусад алдааг давтахгүй.
    */
   async waitForResult(
     sessionId: string,
@@ -171,9 +193,19 @@ export class SessionApi {
     const deadline = await this.waitDeadline(opts);
     const pollMs = opts?.serverPollMs ?? SERVER_POLL_MS;
     let last: SessionResult = { state: "RUNNING" } as SessionResult;
+    let failures = 0;
     while (Date.now() < deadline) {
       const remaining = deadline - Date.now();
-      last = await this.poll(sessionId, Math.max(1_000, Math.min(pollMs, remaining)));
+      try {
+        last = await this.poll(sessionId, Math.max(1_000, Math.min(pollMs, remaining)));
+      } catch (e) {
+        if (!retryablePollError(e)) throw e;
+        const wait = pollBackoffMs(++failures);
+        if (deadline - Date.now() <= wait) throw e;
+        await new Promise((resolve) => setTimeout(resolve, wait));
+        continue;
+      }
+      failures = 0;
       if (last.state === "COMPLETE") return last;
     }
     return last;
