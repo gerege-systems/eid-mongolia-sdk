@@ -1,4 +1,38 @@
 # Changelog
+## 0.51.1 — 2026-12-04
+
+### Docs — no reference to the CA's `/v3/validate/pdf`
+
+The CA's public `POST /v3/validate/pdf` endpoint was removed (2026-12-03). The READMEs (mn, en, zh-CN) and the JSDoc of
+`validatePdf` / `sealPdf` / `SignatureReport.key_medium` no longer point RPs to it; `validatePdf` is described on its own
+(same rules and JSON report as Go `pades.ValidatePDF`). Docs only — no code, API or version change. Checked by reading
+the diff and `git grep validate/pdf` (remaining hits: internal port notes and historical CHANGELOG entries).
+### Tests — validate conformance corpus v17 (124 cases)
+
+- **What:** the vendored Go `pades/testdata/validate` corpus moves to v17 (Go eid-mongolia-sdk-go PR #90): 12 new
+  unsigned cases — object-stream containers whose `/Length`, `/Filter` or `/DecodeParms` points into themselves, a
+  container listed inside itself, two containers pointing into each other, an xref stream whose PNG predictor data is
+  cut short or has a bad row tag, `/Columns 0` on a zlib bomb, xref `/W [0 0 0]`, a row total of 2^21 + 1, object
+  number 2^23 (all `PDF_INVALID`), and 20 000 dictionaries referencing one 4 MiB member (`PDF_NO_SIGNATURE`). Every
+  earlier case is unchanged.
+- **Why:** pins the PDF reader hardening (gerege-systems/pdf v0.1.5) across the Go, TS, Java and .NET SDKs and the CA.
+- **Scope:** test fixtures and the corpus pin only.
+- **Checked:** CI (the validate corpus test, the fixture sync check).
+### Fixed — `session.waitForResult` survives a cut long-poll (CA HA)
+
+- **What:** when a `GET /session/{id}` long-poll fails with a `NetworkError` (connection cut, timeout) or an HTTP 5xx
+  `ApiError` (502/503/504 especially), `waitForResult` now polls again after an exponential backoff with jitter —
+  d = min(5 s, 0.5 s·2^(n−1)) for the n-th consecutive failure, waiting a random [d/2, d] — instead of throwing at once.
+  The retries stay inside the wait's deadline (`maxWaitMs` / `expiresAt` + grace / discovery `sessionTtl`): when the next
+  wait would reach it, the last error is thrown. 4xx (404 session not found, 400, 401, 403) and every other error are
+  thrown without a retry; a COMPLETE result returns as before. `qr.result` waits through `waitForResult` and gets the same
+  behaviour. `poll` (one call) is unchanged. No API change (`waitForResult` takes no AbortSignal, as before).
+- **Why:** the CA runs two app instances behind the proxy since 2026-12-03; when the instance behind a connection changes,
+  the long-poll is cut and the RP saw a hard error in the middle of a session the citizen was still answering.
+- **Where:** `src/session.ts`, `test/session-retry.test.ts` (added to `npm test`).
+- **Checked:** CI (`npm test`: cut connection then COMPLETE, 503/502 then COMPLETE, 404/400/401/403 not retried, deadline
+  reached → the 503 error within the deadline). Same rule as Go eid-mongolia-sdk-go, .NET and Java.
+
 ## 0.51.0 — 2026-12-02
 
 **Upgrade from 0.50.2:** 0.50.2 can crash the process (out of memory) on a PDF with a crafted negative xref offset (see "Reader hardening" below). Integrators should upgrade to 0.51.0.
