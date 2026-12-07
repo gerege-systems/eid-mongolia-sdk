@@ -3,8 +3,12 @@
 // эрэмбээр, Value нь «эх объектын заагч»-тай (ptr) — serialize шууд утгыг дахин бичиж, өөр объектынхыг "N G R"
 // заалтаар үлдээнэ; xref table (Prev гинж, /Size-аар таслах), xref stream (Prev гинж, /W, /Index, PNG Up predictor),
 // object stream (/Extends). Шифрлэлтийг уншихгүй (Prepare өмнө нь PDF_ENCRYPTED буцаана).
+// Hybrid-reference (classic trailer + /XRefStm, ISO 32000-1 §7.5.8.4): digitorus /XRefStm-ийг уншдаггүй — энд
+// validator-ийн дүрмээр (pdf/hybrid.ts — R-дүрмийн нэг эх) нийлүүлж, validator татгалзах файлыг уншихаас татгалзана
+// (ca-eidmongolia-mn docs/specs/hybrid-xref.md R1–R4): signer validator-ийн хүчингүй гэх файлд хэзээ ч гарын үсэг зурахгүй.
 
 import { fromLatin1 } from "../bytes.js";
+import { mergeHybrid, streamFreeHidesOlder, xrefStmKeysOK, type HybridSection } from "./hybrid.js";
 import { InflateLimitError, zlibInflate } from "./inflate.js";
 
 export class PdfError extends Error {}
@@ -34,6 +38,36 @@ const MAX_STREAM_INFLATE = 64 << 20;
 export const MAX_XREF_SECTIONS = 128;
 /** xref stream-ийн мөрийн нийт тоо: max(/Size, 2^21) (Go maxXrefSize). */
 const MAX_XREF_ROWS = 1 << 21;
+/** /XRefStm stream-ийн объектын дугаарын хязгаар (validate MAX_OBJECT_NUMBER). */
+const MAX_HYBRID_OBJECT = 1 << 23;
+
+/** Хүснэгтийн дэд хэсгүүд [эхлэл, тоо] → «дугаар хүснэгтэд бичигдсэн эсэх» (нийлүүлсэн муж дээр хоёртын хайлт). */
+function inRanges(ranges: [number, number][]): (num: number) => boolean {
+  const iv = ranges.filter(([, n]) => n > 0).map(([s, n]): [number, number] => [s, s + n]).sort((a, b) => a[0] - b[0]);
+  const m: [number, number][] = [];
+  for (const r of iv) {
+    const last = m[m.length - 1];
+    if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]);
+    else m.push(r);
+  }
+  return (num) => {
+    let lo = 0;
+    let hi = m.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const [s, e] = m[mid]!;
+      if (num < s) hi = mid - 1;
+      else if (num >= e) lo = mid + 1;
+      else return true;
+    }
+    return false;
+  };
+}
+
+/** Мөр ашиглагдаж буй эсэх (хүснэгтийн «n» байрлал 0 = free, validator useEnt). */
+const xrefInUse = (e: Xref | null): boolean => e !== null && (e.inStream || e.offset !== 0);
+const xrefSame = (a: Xref | null, b: Xref | null): boolean =>
+  a !== null && b !== null && a.inStream === b.inStream && a.offset === b.offset && a.ptr.gen === b.ptr.gen && a.stream.id === b.stream.id;
 
 export interface ObjPtr {
   id: number;
@@ -87,6 +121,8 @@ class ObjDef {
 const EOF_TOKEN = Symbol("eof");
 type Token = PObj | PKeyword | ObjDef | typeof EOF_TOKEN;
 
+/** NUL-гүй хоосон зай (validate isGapSpace): /XRefStm-ийн заасан объектын эхлэлийг олоход. */
+const isGapSpace = (c: number): boolean => c === 9 || c === 10 || c === 12 || c === 13 || c === 32;
 const isSpace = (c: number): boolean => c === 0 || c === 9 || c === 10 || c === 12 || c === 13 || c === 32;
 const isDelim = (c: number): boolean =>
   c === 0x3c || c === 0x3e || c === 0x28 || c === 0x29 || c === 0x5b || c === 0x5d || c === 0x7b || c === 0x7d || c === 0x2f || c === 0x25;
@@ -752,11 +788,12 @@ export class Reader {
   private readXrefTable(b: Lexer): void {
     // Мөрүүдийг сийрэг (дугаар → мөр) цуглуулна: «16777215 1» шиг хэсгийн эхлэл /Size-аар таслахаас өмнө 2^24 мөрийн
     // массив үүсгэхгүй. Үр дүн нь Go-ийн (digitorus) хүснэгттэй ижил: урт = max(дугаар)+1, /Size-аас их бол /Size.
+    // Хэсэг бүрийг тусад нь уншиж (hybrid бол /XRefStm-ийг нийлүүлээд) шинээс хуучин руу нийлүүлнэ.
     const table = new Map<number, Xref>();
     const len = { n: 0 };
-    this.readXrefTableData(b, table, len);
-    const trailer = b.readObject();
-    if (!(trailer instanceof Map)) throw new PdfError("malformed PDF: xref table not followed by trailer dictionary");
+    const secs: HybridSection[] = [];
+    const targets = new Set<number>(); // /XRefStm-ийн заасан stream-ийн эхлэлүүд (R1: давхцахгүй)
+    const trailer = this.tableSection(b, this.startXref, table, len, secs, targets, "malformed PDF: xref table not followed by trailer dictionary");
     const seen = new Set<number>();
     let prevoff = trailer.get("Prev");
     while (prevoff !== undefined && prevoff !== null) {
@@ -768,11 +805,10 @@ export class Reader {
       if (off < 0 || off >= this.bytes.length) throw new PdfError("xref Prev буруу");
       const pb = new Lexer(this.bytes, off);
       if (!isKw(pb.readToken(), "xref")) throw new PdfError("malformed PDF: xref Prev does not point to xref");
-      this.readXrefTableData(pb, table, len);
-      const t2 = pb.readObject();
-      if (!(t2 instanceof Map)) throw new PdfError("malformed PDF: xref Prev table not followed by trailer dictionary");
+      const t2 = this.tableSection(pb, off, table, len, secs, targets, "malformed PDF: xref Prev table not followed by trailer dictionary");
       prevoff = t2.get("Prev");
     }
+    if (streamFreeHidesOlder(secs)) throw new PdfError("hybrid: /XRefStm-ийн free мөр хуучин объектыг нууна"); // R4
     const size = trailer.get("Size");
     if (!(size instanceof PInt)) throw new PdfError("malformed PDF: trailer missing /Size entry");
     const n = Number(size.v) < len.n ? Math.max(0, Number(size.v)) : len.n;
@@ -784,7 +820,102 @@ export class Reader {
     this.trailerPtr = NO_PTR;
   }
 
-  private readXrefTableData(b: Lexer, table: Map<number, Xref>, len: { n: number }): void {
+  /**
+   * Нэг classic хэсэг ("xref"-ийн дараах мөрүүд + trailer): /XRefStm байвал нийлүүлээд (hybrid) table-д шинэ хэсэг
+   * давуу байдлаар нэмнэ. Хэсэг доторх ба хэсэг хоорондын давуу байдал нь өмнөх (нэг толь) уншилттай ижил.
+   */
+  private tableSection(b: Lexer, off: number, table: Map<number, Xref>, len: { n: number }, secs: HybridSection[], targets: Set<number>, noTrailer: string): PDict {
+    const sec = new Map<number, Xref>();
+    const ranges: [number, number][] = [];
+    this.readXrefTableData(b, sec, len, ranges);
+    const trailer = b.readObject();
+    if (!(trailer instanceof Map)) throw new PdfError(noTrailer);
+    const stm = this.hybridStream(trailer, off, targets);
+    let lookup: ((num: number) => boolean) | undefined; // R2/R4-т хэрэгтэй үед л (нэг удаа) байгуулна
+    const inTable = (num: number): boolean => (lookup ??= inRanges(ranges))(num);
+    const stmFree = new Set<number>();
+    for (const num of stm.keys()) if (len.n <= num) len.n = num + 1;
+    const ok = mergeHybrid(stm, { get: (n) => sec.get(n), has: inTable, set: (n, e) => sec.set(n, e!), inUse: xrefInUse, same: xrefSame }, stmFree);
+    if (!ok) throw new PdfError("hybrid: хүснэгт ба /XRefStm зөрчилтэй"); // R2
+    for (const [x, e] of sec) {
+      const cur = table.get(x);
+      if (cur === undefined || (!cur.inStream && cur.offset === 0)) table.set(x, e);
+    }
+    secs.push({ stmFree, mentions: (n) => inTable(n) || stm.has(n), inUse: (n) => xrefInUse(sec.get(n) ?? null) });
+    return trailer;
+  }
+
+  /**
+   * R1 — classic хэсгийн trailer-ийн /XRefStm-ийн заасан xref stream-ийн мөрүүд (hybrid биш бол хоосон): эерэг бүхэл,
+   * файлын дотор, өөр хэсгийн /XRefStm-тэй давхцахгүй, цифрээр эхэлсэн /Type /XRef stream; толинд зөвхөн XREFSTM_KEYS
+   * (хатуу: /Prev, /XRefStm г.м. → татгалзана). Нийлүүлэх дүрэм — pdf/hybrid.ts.
+   */
+  private hybridStream(trailer: PDict, off: number, targets: Set<number>): Map<number, Xref | null> {
+    const x = trailer.get("XRefStm");
+    if (x === undefined || x === null) return new Map();
+    if (!(x instanceof PInt) || x.v <= 0n || x.v >= BigInt(this.bytes.length) || Number(x.v) === off) throw new PdfError("hybrid: /XRefStm буруу");
+    let start = Number(x.v);
+    while (start < this.bytes.length && isGapSpace(this.bytes[start]!)) start++;
+    const c = this.bytes[start];
+    if (c === undefined || c < 0x30 || c > 0x39 || targets.has(start)) throw new PdfError("hybrid: /XRefStm буруу");
+    targets.add(start);
+    const def = new Lexer(this.bytes, start).readObject();
+    if (!(def instanceof ObjDef) || !(def.obj instanceof PStream)) throw new PdfError("hybrid: /XRefStm xref stream биш");
+    const type = def.obj.hdr.get("Type");
+    if (!(type instanceof PName) || type.n !== "XRef") throw new PdfError("hybrid: /XRefStm xref stream биш");
+    if (!xrefStmKeysOK(def.obj.hdr.keys())) throw new PdfError("hybrid: /XRefStm stream-ийн толинд зөвшөөрөгдөөгүй түлхүүр");
+    return this.hybridRows(def.obj);
+  }
+
+  /** /XRefStm stream-ийн мөрүүд: дугаар → мөр (free бол null). validate/pdfobj.ts xrefStream-ийн шалгалт. */
+  private hybridRows(strm: PStream): Map<number, Xref | null> {
+    const ww = strm.hdr.get("W");
+    if (!Array.isArray(ww) || ww.length !== 3) throw new PdfError("hybrid: /W буруу");
+    const w = ww.map((v) => {
+      if (!(v instanceof PInt) || v.v < 0n || v.v > 7n) throw new PdfError("hybrid: /W буруу");
+      return Number(v.v);
+    });
+    const row = w[0]! + w[1]! + w[2]!;
+    if (row === 0) throw new PdfError("hybrid: /W буруу");
+    const size = strm.hdr.get("Size");
+    if (!(size instanceof PInt) || size.v < 0n) throw new PdfError("hybrid: /Size буруу");
+    let index = strm.hdr.get("Index");
+    if (index === undefined || index === null) index = [new PInt(0n), size];
+    if (!Array.isArray(index) || index.length % 2 !== 0) throw new PdfError("hybrid: /Index буруу");
+    const data = new Value(this, NO_PTR, strm).streamData(true);
+    let p = 0;
+    const dec = (n: number): number => {
+      let v = 0;
+      for (let i = 0; i < n; i++) v = v * 256 + data[p + i]!;
+      p += n;
+      return v;
+    };
+    const out = new Map<number, Xref | null>();
+    for (let k = 0; k < index.length; k += 2) {
+      const s = index[k];
+      const n = index[k + 1];
+      if (!(s instanceof PInt) || !(n instanceof PInt) || s.v < 0n || s.v >= BigInt(MAX_HYBRID_OBJECT) || n.v < 0n || n.v > BigInt(Math.floor((data.length - p) / row))) {
+        throw new PdfError("hybrid: /Index буруу");
+      }
+      const first = Number(s.v);
+      for (let j = 0; j < Number(n.v); j++) {
+        const num = first + j;
+        if (num >= MAX_HYBRID_OBJECT || out.has(num)) throw new PdfError("hybrid: /XRefStm-ийн мөр буруу");
+        if (++this.xrefRows > MAX_XREF_ROWS) throw new PdfError("xref stream: too many entries");
+        const kind = w[0]! > 0 ? dec(w[0]!) : 1;
+        const f2 = dec(w[1]!);
+        const f3 = dec(w[2]!);
+        if (kind === 0) out.set(num, null);
+        else if (kind === 1) out.set(num, f2 === 0 ? null : { ptr: { id: num, gen: f3 & 0xffff }, inStream: false, stream: NO_PTR, offset: f2 });
+        else if (kind === 2) out.set(num, { ptr: { id: num, gen: 0 }, inStream: true, stream: { id: f2, gen: 0 }, offset: f3 });
+        else throw new PdfError("hybrid: /XRefStm-ийн мөрийн төрөл буруу");
+      }
+    }
+    if (p !== data.length) throw new PdfError("hybrid: /XRefStm-ийн өгөгдөл илүү");
+    return out;
+  }
+
+  private readXrefTableData(b: Lexer, table: Map<number, Xref>, len: { n: number }, ranges: [number, number][]): void {
     for (;;) {
       const tok = b.readToken();
       if (isKw(tok, "trailer")) break;
@@ -793,6 +924,7 @@ export class Reader {
       const start = Number(tok.v);
       const count = Number(n.v);
       if (start < 0 || count < 0 || start + count > 1 << 24) throw new PdfError("malformed xref table");
+      ranges.push([start, count]);
       for (let i = 0; i < count; i++) {
         const off = b.readToken();
         const gen = b.readToken();

@@ -6,6 +6,7 @@
 // Go-ийн утгын төрөл ↔ TS: nil → null, bool → boolean, int64 → bigint, float64 → PReal, pdfName → PName, pdfStr → PStr
 // (latin1 мөр), pdfRef → PRef, pdfArr → PVal[], pdfDict → Map (null утгагүй), pdfStream → PStream.
 
+import { mergeHybrid, streamFreeHidesOlder } from "../pdf/hybrid.js";
 import { InflateError, adler32, inflateRaw, type InflateInfo } from "../pdf/inflate.js";
 
 const MAX_PDF_DEPTH = 64;
@@ -697,17 +698,11 @@ export class PdfView {
     sec.stmStart = start;
     sec.stmEnd = p.pos;
     sec.stmFree = new Set();
-    for (const [num, e] of stm) {
-      const t = ent(sec.ents, num);
-      if (inUse(t)) {
-        if (inUse(e) && !entEq(e, t)) throw errPDFSyntax();
-      } else if (inUse(e)) {
-        sec.ents.set(num, e);
-      } else if (!sec.ents.has(num)) {
-        sec.ents.set(num, e);
-        sec.stmFree.add(num);
-      }
+    // R2/R3 (pdf/hybrid.ts — signer-ийн уншигчтай нэг эх).
+    if (!mergeHybrid(stm, { get: (n) => sec.ents.get(n), has: (n) => sec.ents.has(n), set: (n, e) => sec.ents.set(n, e), inUse, same: entEq }, sec.stmFree)) {
+      throw errPDFSyntax();
     }
+    for (const num of sec.stmFree) sec.ents.set(num, stm.get(num)!);
   }
 
   /** xrefStream — p-ийн байрлал дахь xref stream объект (/Type /XRef): мөр бүрийг set-ээр бүртгэж, толийг буцаана. */
@@ -896,24 +891,14 @@ export function openView(b: Uint8Array, budget: PdfBudget): PdfView {
     if (!isInt(prev) || prev < 0n || prev >= BigInt(b.length)) throw errPDFSyntax();
     off = Number(prev);
   }
-  const from = new Map<number, number>(); // дугаар → v.xref-ийн мөрийг өгсөн хэсгийн индекс
-  v.sections.forEach((sec, i) => {
-    for (const [num, e] of sec.ents) {
-      if (!v.xref.has(num)) {
-        v.xref.set(num, e);
-        from.set(num, i);
-      }
-    }
-  });
+  for (const sec of v.sections) {
+    for (const [num, e] of sec.ents) if (!v.xref.has(num)) v.xref.set(num, e);
+  }
   // Hybrid-ийн stream-д л бичигдсэн чөлөөт мөр нь хуучин хэсгийн ашиглагдаж буй объектыг нууж байвал уншигчид зөрнө:
   // spec-ийн дагуу (энэ validator) null, mobile/Java reader хуучин объектыг уншина (stream-ийн free мөрийг алгасдаг).
-  // Аль нь ч «зөв» биш тул татгалзана (ca-eidmongolia-mn docs/specs/hybrid-xref.md §R4).
-  v.sections.forEach((sec, i) => {
-    for (const num of sec.stmFree) {
-      if (from.get(num) !== i) continue;
-      for (const old of v.sections.slice(i + 1)) if (inUse(ent(old.ents, num))) throw errPDFSyntax();
-    }
-  });
+  // Аль нь ч «зөв» биш тул татгалзана (ca-eidmongolia-mn docs/specs/hybrid-xref.md §R4; pdf/hybrid.ts).
+  const hs = v.sections.map((sec) => ({ stmFree: sec.stmFree, mentions: (n: number) => sec.ents.has(n), inUse: (n: number) => inUse(ent(sec.ents, n)) }));
+  if (streamFreeHidesOlder(hs)) throw errPDFSyntax();
   v.trailer = v.sections[0]!.trailer;
   const size = dget(v.trailer, "Size");
   if (!isInt(size)) throw errPDFSyntax();
