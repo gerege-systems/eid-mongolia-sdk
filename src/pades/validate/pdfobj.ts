@@ -1,6 +1,6 @@
 // Revision-ийн шинжилгээнд (revisions.ts) зориулсан ХАТУУ PDF задлагч — Go SDK pades/internal/validate/pdfobj.go-ийн
 // (CA-ийн нийтийн шалгагчийн кодын) 1:1 порт. Зөвшөөрөгч биш, татгалзагч: ойлгоогүй зүйл бүр (давхар түлхүүр, танихгүй
-// filter, хэт гүн бүтэц, /Encrypt, hybrid xref) алдаа болж, дуудагч нь «гарын үсгийн дараа өөрчлөгдсөн» гэж үзнэ (fail
+// filter, хэт гүн бүтэц, /Encrypt, зөрчилтэй hybrid xref) алдаа болж, дуудагч нь «гарын үсгийн дараа өөрчлөгдсөн» гэж үзнэ (fail
 // closed). Рекурс MAX_PDF_DEPTH-ээр, нийт ажил PdfBudget-ээр хязгаарлагдана.
 //
 // Go-ийн утгын төрөл ↔ TS: nil → null, bool → boolean, int64 → bigint, float64 → PReal, pdfName → PName, pdfStr → PStr
@@ -583,7 +583,15 @@ export interface XrefSection {
   start: number;
   end: number;
   trailer: PDict;
+  /** hybrid бол /XRefStm-ийн мөрүүдийг нийлүүлсэн (hybrid()). */
   ents: Map<number, XrefEnt>;
+  /**
+   * Hybrid (classic trailer + /XRefStm, ISO 32000-1 §7.5.8.4): заасан xref stream объектын эхлэл ба төгсгөл
+   * (stmStart === 0 бол hybrid биш); stmFree — хүснэгтэд байхгүй, stream-д чөлөөтэй гэж бичигдсэн дугаарууд.
+   */
+  stmStart: number;
+  stmEnd: number;
+  stmFree: Set<number>;
 }
 
 export class PdfView {
@@ -607,7 +615,7 @@ export class PdfView {
   section(off: number): XrefSection {
     const p = this.parser(off);
     p.skipGap();
-    const sec: XrefSection = { off, start: p.pos, end: 0, trailer: new Map(), ents: new Map() };
+    const sec: XrefSection = { off, start: p.pos, end: 0, trailer: new Map(), ents: new Map(), stmStart: 0, stmEnd: 0, stmFree: new Set() };
     const c0 = p.b[p.pos];
     if (p.pos >= p.b.length || (c0 !== 0x78 && !isDigit(c0))) throw errPDFSyntax();
     const set = (num: number, e: XrefEnt): void => {
@@ -649,8 +657,61 @@ export class PdfView {
       if (!isDict(t)) throw errPDFSyntax();
       sec.trailer = t;
       sec.end = p.pos;
+      this.hybrid(sec);
       return sec;
     }
+    sec.trailer = this.xrefStream(p, set);
+    sec.end = p.pos;
+    return sec;
+  }
+
+  /**
+   * hybrid — classic хэсгийн trailer-ийн /XRefStm-ийн заасан xref stream-ийн мөрүүдийг тэр хэсэгт нийлүүлнэ
+   * (ISO 32000-1 §7.5.8.4: хүснэгт эхэлж, хүснэгтэд байхгүй/чөлөөтэй дугаарыг stream-ээс). Дүрмүүд
+   * (ca-eidmongolia-mn docs/specs/hybrid-xref.md):
+   *   - /XRefStm нь эерэг бүхэл, файлын дотор, «N G obj» эхлэлтэй /Type /XRef stream руу заана (xrefStream-ийн
+   *     бүх шалгалт); stream-ийн /Prev, /XRefStm-ийг тооцохгүй (spec);
+   *   - ижил дугаар хүснэгтэд БА stream-д ашиглагдаж буй бөгөөд мөр нь өөр (байрлал, үе, ObjStm/дотор
+   *     дараалал) → татгалзана: 1.5-аас өмнөх ба орчин үеийн уншигч өөр объект харах «shadow»;
+   *   - хүснэгтэд ашиглагдаж буй, stream-д чөлөөтэй → хүснэгтийнх (бүх уншигч ижил);
+   *   - хүснэгтэд чөлөөтэй/байхгүй, stream-д ашиглагдаж буй → stream-ийнх (spec-ийн зориулалт: ObjStm доторх
+   *     объектыг хуучин уншигчаас нуух);
+   *   - хүснэгтэд байхгүй, stream-д чөлөөтэй → чөлөөтэй (stmFree; openView хуучин объект нуухыг татгалзана).
+   */
+  hybrid(sec: XrefSection): void {
+    if (!sec.trailer.has("XRefStm")) return;
+    const x = dget(sec.trailer, "XRefStm");
+    if (!isInt(x) || x <= 0n || x >= BigInt(this.b.length) || Number(x) === sec.off) throw errPDFSyntax();
+    const p = this.parser(Number(x));
+    p.skipGap();
+    const start = p.pos;
+    if (start >= this.b.length || !isDigit(this.b[start]) || start === sec.start) throw errPDFSyntax();
+    const stm = new Map<number, XrefEnt>();
+    const set = (num: number, e: XrefEnt): void => {
+      if (num >= MAX_OBJECT_NUMBER) throw errPDFSyntax();
+      if (stm.has(num)) throw errPDFSyntax();
+      stm.set(num, e);
+      this.budget.node();
+    };
+    this.xrefStream(p, set);
+    sec.stmStart = start;
+    sec.stmEnd = p.pos;
+    sec.stmFree = new Set();
+    for (const [num, e] of stm) {
+      const t = ent(sec.ents, num);
+      if (inUse(t)) {
+        if (inUse(e) && !entEq(e, t)) throw errPDFSyntax();
+      } else if (inUse(e)) {
+        sec.ents.set(num, e);
+      } else if (!sec.ents.has(num)) {
+        sec.ents.set(num, e);
+        sec.stmFree.add(num);
+      }
+    }
+  }
+
+  /** xrefStream — p-ийн байрлал дахь xref stream объект (/Type /XRef): мөр бүрийг set-ээр бүртгэж, толийг буцаана. */
+  xrefStream(p: PdfParser, set: (num: number, e: XrefEnt) => void): PDict {
     const o = p.indirect(undefined);
     const st = o.val;
     if (!(st instanceof PStream) || !ifaceEq(dget(st.dict, "Type"), new PName("XRef"))) throw errPDFSyntax();
@@ -700,9 +761,7 @@ export class PdfView {
       }
     }
     if (cur !== data.length) throw errPDFSyntax();
-    sec.trailer = st.dict;
-    sec.end = p.pos;
-    return sec;
+    return st.dict;
   }
 
   /** Ашиглагдаж буй num объектыг задална (толгойн дугаар/үе xref-тэй таарах ёстой). */
@@ -825,15 +884,36 @@ export function openView(b: Uint8Array, budget: PdfBudget): PdfView {
     seen.add(off);
     const sec = v.section(off);
     v.sections.push(sec);
-    if (dget(sec.trailer, "Encrypt") !== null || dget(sec.trailer, "XRefStm") !== null) throw errPDFSyntax();
+    // /Encrypt: шифрлэгдсэн объектыг харьцуулж чадахгүй. /XRefStm (hybrid) нь hybrid()-д нийлүүлэгдсэн; түүний stream
+    // гинжийн өөр хэсэгтэй (эсвэл өөр /XRefStm-тэй) давхцвал аль хэсгийнх нь вэ гэдэг уншигчаас хамаарна.
+    if (dget(sec.trailer, "Encrypt") !== null) throw errPDFSyntax();
+    if (sec.stmStart !== 0) {
+      if (seen.has(sec.stmStart)) throw errPDFSyntax();
+      seen.add(sec.stmStart);
+    }
     if (!sec.trailer.has("Prev")) break;
     const prev = dget(sec.trailer, "Prev");
     if (!isInt(prev) || prev < 0n || prev >= BigInt(b.length)) throw errPDFSyntax();
     off = Number(prev);
   }
-  for (const sec of v.sections) {
-    for (const [num, e] of sec.ents) if (!v.xref.has(num)) v.xref.set(num, e);
-  }
+  const from = new Map<number, number>(); // дугаар → v.xref-ийн мөрийг өгсөн хэсгийн индекс
+  v.sections.forEach((sec, i) => {
+    for (const [num, e] of sec.ents) {
+      if (!v.xref.has(num)) {
+        v.xref.set(num, e);
+        from.set(num, i);
+      }
+    }
+  });
+  // Hybrid-ийн stream-д л бичигдсэн чөлөөт мөр нь хуучин хэсгийн ашиглагдаж буй объектыг нууж байвал уншигчид зөрнө:
+  // spec-ийн дагуу (энэ validator) null, mobile/Java reader хуучин объектыг уншина (stream-ийн free мөрийг алгасдаг).
+  // Аль нь ч «зөв» биш тул татгалзана (ca-eidmongolia-mn docs/specs/hybrid-xref.md §R4).
+  v.sections.forEach((sec, i) => {
+    for (const num of sec.stmFree) {
+      if (from.get(num) !== i) continue;
+      for (const old of v.sections.slice(i + 1)) if (inUse(ent(old.ents, num))) throw errPDFSyntax();
+    }
+  });
   v.trailer = v.sections[0]!.trailer;
   const size = dget(v.trailer, "Size");
   if (!isInt(size)) throw errPDFSyntax();

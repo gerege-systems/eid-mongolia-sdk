@@ -524,6 +524,17 @@ export class Classifier {
           const c = this.fin.b[i];
           if (c === 0 || c === 0x25) throw errNotSignatureOnly();
         }
+        // Hybrid хэсэг (ca-eidmongolia-mn docs/specs/hybrid-xref.md §R5): stream нь мөн мужийн ард бичигдсэн шинэ объект
+        // (мужийн доторх хуучин xref stream руу заавал нуусан мөрүүдийг сэргээнэ), хатуу горимоор задарна.
+        // Манай signer (digitorus, mobile PdfIncremental) /XRefStm хэзээ ч бичдэггүй → own-д үгүй.
+        if (s.stmStart !== 0) {
+          if (this.own || s.stmStart < this.end) throw errNotSignatureOnly();
+          const sp = this.fin.parser(s.stmStart);
+          sp.strict = true;
+          sp.indirect(undefined);
+          spans.push([s.stmStart, s.stmEnd]);
+          keys.push("XRefStm");
+        }
       } else {
         keys.push("Type", "W", "Index", "Length", "Filter", "DecodeParms");
         const sp = this.fin.parser(s.start);
@@ -539,7 +550,7 @@ export class Classifier {
         if (e.kind === ENT_USE) {
           const c = this.fin.b[e.off];
           if (e.off < this.end || e.off >= this.fin.b.length || c === undefined || c < 0x30 || c > 0x39) throw errNotSignatureOnly();
-          if (e.off === s.start) {
+          if (e.off === s.start || (s.stmStart !== 0 && e.off === s.stmStart)) {
             this.infra.add(num);
             this.xrefSelf.add(num);
             continue;
