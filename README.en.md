@@ -878,50 +878,9 @@ Tested: Chromium and WebKit (Playwright, `npm run test:convert-e2e`) — .docx a
 cancellation, a page without COEP. The 147 MB WASM needs a lot of memory in mobile browsers — it may crash on a weak
 phone.
 
-## 3f. Emailing the signed file — `eid.share()` (`SIGN` permission)
+## 3f. Emailing the signed file — removed (0.53.0)
 
-Sends your signed PDF as an attachment to the next signer / recipient (`POST /share`). The CA does **not store** the file: it checks
-that it has a valid eID signature, sends it, and discards it. A separate email goes to each recipient.
-
-> Always on at the CA (no flag since 2026-10-16). Read the limits and quota from `await eid.shareInfo()`;
-> if `enabled` is false, the email service is temporarily not configured (503).
-
-```ts
-import { ShareError } from "@gerege-systems/eid-mongolia-sdk";
-
-const info = await eid.shareInfo(); // { enabled, maxFileBytes, maxRecipients, quota: { perRPHour, perRPDay, perRecipientDay }, … }
-if (info.enabled) {
-  try {
-    const r = await eid.share({
-      file: signedPdf,                 // Uint8Array | ArrayBuffer | Blob/File; ≤ 3 080 192 bytes
-      filename: "contract.pdf",           // with a .pdf extension; defaults to the File's name or document.pdf
-      to: ["next@example.mn"],         // 1–5, no duplicates
-      subject: "Contract — signature",   // ≤ 150; the CA adds a "‹RP name›: …" prefix
-      message: "Please add the second signature", // ≤ 1000
-      lang: "mn",                      // mn | en
-    });
-    console.log(r.sent, r.sha256, r.signatures, r.docID); // docID — if registered at the CA (a verify link goes in the email)
-  } catch (e) {
-    if (e instanceof ShareError) {
-      // e.code: ShareErrorCode; 422 → e.reason; 502 → e.sent / e.failed / e.recipients ("sent" | "failed", in the order of to)
-    }
-    throw e;
-  }
-}
-```
-
-| HTTP | `ShareError.code` | Description |
-|---|---|---|
-| 400 | `REQUEST_INVALID`, `FILE_EMPTY`, `RECIPIENT_REQUIRED`, `TOO_MANY_RECIPIENTS`, `RECIPIENT_INVALID`, `RECIPIENT_DUPLICATE` | field errors |
-| 413 | `FILE_TOO_LARGE` | the file / email exceeds the limit |
-| 415 | `FILE_TYPE_NOT_SUPPORTED` | not a PDF (the extension, Content-Type and `%PDF-` must all match), a PDF that cannot be parsed or is encrypted |
-| 422 | `FILE_NOT_SIGNED` | `.reason`: `no_signature` \| `invalid` \| `untrusted` |
-| 429 | `RATE_LIMITED` | quota; `.retryAfterMs`, `.retryable` |
-| 502 | `MAIL_FAILED` | `.sent`, `.failed`, `.recipients` — resend only the `failed` ones |
-| 503 | `MAIL_UNAVAILABLE`, `VALIDATOR_UNAVAILABLE`, `VALIDATOR_BUSY` (`SHARE_DISABLED` — older CA) | configuration / load (`VALIDATOR_*` — Retry-After) |
-
-401 → `AuthenticationError`, 403 (no SIGN permission, IP/mTLS) → `ForbiddenError`. Quota: per RP 300 requests per hour / 3000 per day,
-10 emails per day per recipient (take the actual values from `shareInfo().quota`). The timeout defaults to 150 s (`timeoutMs`).
+`eid.share()`, `eid.shareInfo()` and `ShareError` were removed in 0.53.0: the CA removed its `POST /share` service on 2026-12-08 (404).
 
 ## 3g. Verifying a signed PDF — `@gerege-systems/eid-mongolia-sdk/validate` (0.20.0)
 
@@ -1477,7 +1436,6 @@ If any step fails it throws `ValidationError` — **do not trust** the response.
 | `NoSigningCertificateError` | 409 `NO_SIGNING_CERTIFICATE` — no signing certificate / device (sign, cert-choice start); a subclass of `ApiError` |
 | `CertChoiceInvalidError` | 409 `CERT_CHOICE_INVALID` — the linked sign's certificate-choice is invalid; a subclass of `ApiError` |
 | `RequestInvalidError` | 400 `REQUEST_INVALID` — a bad request (e.g. `linkedSessionID` missing); a subclass of `ApiError` |
-| `ShareError` | `share()`'s 4xx/5xx (other than 401/403) — `.code` (`ShareErrorCode`), `.reason` (422), `.sent`/`.failed`/`.recipients` (502); a subclass of `ApiError` |
 | `ApiError` | other HTTP errors (`.status`, `.body`, the server's `.code`, `.retryAfterMs`, `.headers`, `.retryable` — e.g. 404 `ORG_NOT_FOUND`) |
 | `ResponseTooLargeError` | the response exceeds the SDK's limit (JSON 4 MiB) — `.op`, `.limit` |
 | `NetworkError` | timeout/network (`.op` — a path without identifiers, `.timeout`) |

@@ -34,7 +34,6 @@ export const RP_ROUTES = {
   pdfSignatures: { method: "POST", path: "/pdf/signatures" },
   tokenAuthChallenge: { method: "POST", path: "/token/auth/challenge" },
   tokenAuthVerify: { method: "POST", path: "/token/auth/verify" },
-  share: { method: "POST", path: "/share" },
   /** «Миний QR» (CA гэрээ myqr-2026-10-26): `{qr, relyingPartyUUID, relyingPartyName, nonce}` → `{sessionID}`. */
   authQr: { method: "POST", path: "/authentication/qr" },
   /** Байгууллагын тамганы гэрчилгээ (CA `dto.SealCertificateResponse`). */
@@ -82,11 +81,6 @@ export const PDF_SIGNATURE_REGISTER_FIELDS = [
 ] as const;
 
 /**
- * `POST /share`-ийн multipart талбарууд — CA `server/internal/httpapi/handlers_share.go` `parseShareRequest` (CA main
- * 0329ef95, !371). CA үл мэдэгдэх талбарыг 400 REQUEST_INVALID-аар татгалздаг. Live discovery-ийн `endpoints.share`
- * тайлбартай гэрээний тест тулгана.
- */
-/**
  * `POST /seal/{orgEtsi}`-ийн биеийн талбарууд, SDK-ийн илгээдэг — CA `server/internal/dto/org_dtos.go` `SealRequest`-ийн
  * JSON tag (`relyingPartyUUID`/`relyingPartyName` нь CA-д заавал биш). `docId`/`revIndex` нөөц —
  * {@link SEAL_RESERVATION_FIELDS}. CA `DisallowUnknownFields`.
@@ -115,8 +109,6 @@ export const SEAL_REGISTER_FIELDS = [
 
 /** `POST /seal/grants`-ийн биеийн талбарууд (CA `handlers_seal_grant_rp.go`). */
 export const SEAL_GRANT_REQUEST_FIELDS = ["orgEtsi", "sessionId"] as const;
-
-export const SHARE_FORM_FIELDS = ["file", "filename", "to", "subject", "message", "lang"] as const;
 
 /**
  * Template-ийн `{param}`-уудыг дарааллаар нь `encodeURIComponent` хийсэн `args`-аар орлуулна. 0.50.0-аас хоосон, "." эсвэл
