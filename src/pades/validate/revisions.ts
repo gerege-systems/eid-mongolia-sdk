@@ -524,17 +524,11 @@ export class Classifier {
           const c = this.fin.b[i];
           if (c === 0 || c === 0x25) throw errNotSignatureOnly();
         }
-        // Hybrid хэсэг (ca-eidmongolia-mn docs/specs/hybrid-xref.md §R5): stream нь мөн мужийн ард бичигдсэн шинэ объект
-        // (мужийн доторх хуучин xref stream руу заавал нуусан мөрүүдийг сэргээнэ), хатуу горимоор задарна.
-        // Манай signer (digitorus, mobile PdfIncremental) /XRefStm хэзээ ч бичдэггүй → own-д үгүй.
-        if (s.stmStart !== 0) {
-          if (this.own || s.stmStart < this.end) throw errNotSignatureOnly();
-          const sp = this.fin.parser(s.stmStart);
-          sp.strict = true;
-          sp.indirect(undefined);
-          spans.push([s.stmStart, s.stmEnd]);
-          keys.push("XRefStm");
-        }
+        // Hybrid хэсэг (ca-eidmongolia-mn docs/specs/hybrid-xref.md §R5): гарын үсгийн дараа аль ч профайл, аль ч алхамд
+        // (own, DSS-only, хуримтлагдсан) үгүй. Манай signer (digitorus, mobile PdfIncremental) бичдэггүй, Acrobat LTV
+        // бичдэг гэх нотолгоо байхгүй; харин хүснэгтийн free мөр ба stream-ийн /Prev-ийг pdf.js spec-ээс өөрөөр уншдаг
+        // тул энд нээлттэй үлдээвэл shadow зам болно.
+        if (s.stmStart !== 0) throw errNotSignatureOnly();
       } else {
         keys.push("Type", "W", "Index", "Length", "Filter", "DecodeParms");
         const sp = this.fin.parser(s.start);
@@ -550,7 +544,7 @@ export class Classifier {
         if (e.kind === ENT_USE) {
           const c = this.fin.b[e.off];
           if (e.off < this.end || e.off >= this.fin.b.length || c === undefined || c < 0x30 || c > 0x39) throw errNotSignatureOnly();
-          if (e.off === s.start || (s.stmStart !== 0 && e.off === s.stmStart)) {
+          if (e.off === s.start) {
             this.infra.add(num);
             this.xrefSelf.add(num);
             continue;
@@ -653,6 +647,12 @@ export class Classifier {
     if (!isRef(fr) || !isRef(br) || (fr.num !== br.num && !this.isNew.has(fr.num))) throw errNotSignatureOnly();
     const fc = this.fin.deref(fr);
     const bc = this.base.deref(br);
+    // prod профайлд гарын үсгийн дараа Catalog ObjStm руу шилжихгүй/шинээр орохгүй (R8): манай signer, LTV алхам Catalog-ийг
+    // шууд объектоор бичдэг; шахсан Catalog нь ObjStm-ийн задлалтаас хамаарсан шинэ зам нээнэ.
+    if (this.ownProfile) {
+      const fe = ent(this.fin.xref, fr.num);
+      if (fe.kind === ENT_COMP && !entEq(fe, ent(this.base.xref, br.num))) throw errNotSignatureOnly();
+    }
     const except = ["AcroForm", "DSS", "Perms", "Version"];
     if (this.dssOnly) except.push("Extensions", "Metadata");
     if (!isDict(fc) || !isDict(bc) || !sameExcept(bc, fc, ...except)) throw errNotSignatureOnly();

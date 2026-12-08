@@ -6,14 +6,14 @@
 // Go-ийн утгын төрөл ↔ TS: nil → null, bool → boolean, int64 → bigint, float64 → PReal, pdfName → PName, pdfStr → PStr
 // (latin1 мөр), pdfRef → PRef, pdfArr → PVal[], pdfDict → Map (null утгагүй), pdfStream → PStream.
 
-import { mergeHybrid, streamFreeHidesOlder } from "../pdf/hybrid.js";
+import { MAX_OBJECT_NUMBER, hybridStmDictOK, mergeHybrid, streamFreeHidesOlder, xrefRowOK } from "../pdf/hybrid.js";
 import { InflateError, adler32, inflateRaw, type InflateInfo } from "../pdf/inflate.js";
 
 const MAX_PDF_DEPTH = 64;
 const MAX_PDF_NODES = 1_000_000;
 const MAX_PDF_INFLATE = 64 << 20;
 const MAX_XREF_SECTIONS = 128;
-export const MAX_OBJECT_NUMBER = 1 << 23;
+export { MAX_OBJECT_NUMBER }; // pdf/hybrid.ts (нэг эх)
 
 /** Go errPDFSyntax / errPDFLimit / errNotSignatureOnly — бүгд «зөвшөөрөгдөөгүй». */
 export class PdfObjError extends Error {}
@@ -587,11 +587,10 @@ export interface XrefSection {
   /** hybrid бол /XRefStm-ийн мөрүүдийг нийлүүлсэн (hybrid()). */
   ents: Map<number, XrefEnt>;
   /**
-   * Hybrid (classic trailer + /XRefStm, ISO 32000-1 §7.5.8.4): заасан xref stream объектын эхлэл ба төгсгөл
+   * Hybrid (classic trailer + /XRefStm, ISO 32000-1 §7.5.8.4): заасан xref stream объектын бодит эхлэл
    * (stmStart === 0 бол hybrid биш); stmFree — хүснэгтэд байхгүй, stream-д чөлөөтэй гэж бичигдсэн дугаарууд.
    */
   stmStart: number;
-  stmEnd: number;
   stmFree: Set<number>;
 }
 
@@ -616,7 +615,7 @@ export class PdfView {
   section(off: number): XrefSection {
     const p = this.parser(off);
     p.skipGap();
-    const sec: XrefSection = { off, start: p.pos, end: 0, trailer: new Map(), ents: new Map(), stmStart: 0, stmEnd: 0, stmFree: new Set() };
+    const sec: XrefSection = { off, start: p.pos, end: 0, trailer: new Map(), ents: new Map(), stmStart: 0, stmFree: new Set() };
     const c0 = p.b[p.pos];
     if (p.pos >= p.b.length || (c0 !== 0x78 && !isDigit(c0))) throw errPDFSyntax();
     const set = (num: number, e: XrefEnt): void => {
@@ -646,6 +645,9 @@ export class PdfView {
           const o = Number(os);
           const g = Number(gs);
           if (o > p.b.length || g > 65535) throw errPDFSyntax();
+          // Объект 0 (R8): pdf.js 0-ийн free биш мөрөөр «unexpected first object» гэж тэр хэсгийн trailer, /Prev-ийг алдаж
+          // бүтэн скан руу орно; «1 N» subsection-ий эхний мөр free бол 0-ээс эхэлсэн гэж дугаарлана.
+          if ((first + i === 0 && row[17] !== "f") || (first === 1 && i === 0 && row[17] === "f")) throw errPDFSyntax();
           let e: XrefEnt;
           if (row[17] === "n") e = useEnt(o, g);
           else if (row[17] === "f") e = { kind: ENT_FREE, off: 0, gen: 0, idx: 0 };
@@ -668,15 +670,13 @@ export class PdfView {
 
   /**
    * hybrid — classic хэсгийн trailer-ийн /XRefStm-ийн заасан xref stream-ийн мөрүүдийг тэр хэсэгт нийлүүлнэ
-   * (ISO 32000-1 §7.5.8.4: хүснэгт эхэлж, хүснэгтэд байхгүй/чөлөөтэй дугаарыг stream-ээс). Дүрмүүд
-   * (ca-eidmongolia-mn docs/specs/hybrid-xref.md):
-   *   - /XRefStm нь эерэг бүхэл, файлын дотор, «N G obj» эхлэлтэй /Type /XRef stream руу заана (xrefStream-ийн
-   *     бүх шалгалт); stream-ийн /Prev, /XRefStm-ийг тооцохгүй (spec);
-   *   - ижил дугаар хүснэгтэд БА stream-д ашиглагдаж буй бөгөөд мөр нь өөр (байрлал, үе, ObjStm/дотор
-   *     дараалал) → татгалзана: 1.5-аас өмнөх ба орчин үеийн уншигч өөр объект харах «shadow»;
-   *   - хүснэгтэд ашиглагдаж буй, stream-д чөлөөтэй → хүснэгтийнх (бүх уншигч ижил);
-   *   - хүснэгтэд чөлөөтэй/байхгүй, stream-д ашиглагдаж буй → stream-ийнх (spec-ийн зориулалт: ObjStm доторх
-   *     объектыг хуучин уншигчаас нуух);
+   * (ISO 32000-1 §7.5.8.4). Дүрмүүд (ca-eidmongolia-mn docs/specs/hybrid-xref.md; нийлүүлэх ба толины дүрэм pdf/hybrid.ts):
+   *   - /XRefStm нь эерэг бүхэл, файлын дотор, «N G obj» эхлэлтэй /Type /XRef stream руу заана (xrefStream-ийн бүх
+   *     шалгалт); stream-ийн толь зөвхөн HYBRID_STM_KEYS, /Prev /Root /Info /ID нь trailer-ийнхтэй ижил, /Size ≤ trailer;
+   *   - ижил дугаар хүснэгтэд БА stream-д ашиглагдаж буй бөгөөд мөр нь өөр → татгалзана (shadow);
+   *   - хүснэгтэд ашиглагдаж буй, stream-д чөлөөтэй → хүснэгтийнх;
+   *   - хүснэгтэд чөлөөтэй (f / n байрлал 0), stream-д ашиглагдаж буй → татгалзана (pdf.js free-г сонгоно);
+   *   - хүснэгтэд байхгүй, stream-д ашиглагдаж буй → stream-ийнх (Word: hybrid хэсгийн хүснэгт хоосон);
    *   - хүснэгтэд байхгүй, stream-д чөлөөтэй → чөлөөтэй (stmFree; openView хуучин объект нуухыг татгалзана).
    */
   hybrid(sec: XrefSection): void {
@@ -694,14 +694,15 @@ export class PdfView {
       stm.set(num, e);
       this.budget.node();
     };
-    this.xrefStream(p, set);
+    const sd = this.xrefStream(p, set);
+    const ss = dget(sd, "Size"); // xrefStream: бүхэл ≥ 0
+    const ts = dget(sec.trailer, "Size");
+    const same = (k: string): boolean => dget(sd, k) === null || pdfEqual(dget(sd, k), dget(sec.trailer, k));
+    if (!hybridStmDictOK(sd.keys(), same) || !isInt(ts) || !isInt(ss) || ss > ts) throw errPDFSyntax();
     sec.stmStart = start;
-    sec.stmEnd = p.pos;
     sec.stmFree = new Set();
-    // R2/R3 (pdf/hybrid.ts — signer-ийн уншигчтай нэг эх).
-    if (!mergeHybrid(stm, { get: (n) => sec.ents.get(n), has: (n) => sec.ents.has(n), set: (n, e) => sec.ents.set(n, e), inUse, same: entEq }, sec.stmFree)) {
-      throw errPDFSyntax();
-    }
+    const ok = mergeHybrid(stm, { get: (n) => sec.ents.get(n), has: (n) => sec.ents.has(n), set: (n, e) => sec.ents.set(n, e), inUse, same: entEq }, sec.stmFree);
+    if (!ok) throw errPDFSyntax();
     for (const num of sec.stmFree) sec.ents.set(num, stm.get(num)!);
   }
 
@@ -747,11 +748,17 @@ export class PdfView {
         if (width[0]! > 0) kind = field(width[0]!);
         const f2 = field(width[1]!);
         const f3 = field(width[2]!);
+        if (f0 + j === 0 && kind !== 0) throw errPDFSyntax(); // объект 0 зөвхөн free (R8)
         let e: XrefEnt;
         if (kind === 0) e = { kind: ENT_FREE, off: 0, gen: 0, idx: 0 };
-        else if (kind === 1) e = useEnt(f2, f3);
-        else if (kind === 2) e = { kind: ENT_COMP, off: f2, gen: 0, idx: f3 };
-        else throw errPDFSyntax();
+        // Хязгаар (R1): үе ≤ 65535, ObjStm-ийн дугаар ба доторх дараалал < MAX_OBJECT_NUMBER (pdf/hybrid.ts).
+        else if (kind === 1) {
+          if (!xrefRowOK(kind, f2, f3)) throw errPDFSyntax();
+          e = useEnt(f2, f3);
+        } else if (kind === 2) {
+          if (!xrefRowOK(kind, f2, f3)) throw errPDFSyntax();
+          e = { kind: ENT_COMP, off: f2, gen: 0, idx: f3 };
+        } else throw errPDFSyntax();
         set(f0 + j, e);
       }
     }
@@ -819,7 +826,8 @@ export class PdfView {
   }
 
   objStm(num: number): ObjStm {
-    if (ent(this.xref, num).kind !== ENT_USE) throw errPDFSyntax();
+    // Агуулагч нь шууд, үе 0 (R8): pdf.js (ба mobile) ObjStm-ийг үргэлж «num 0 R»-ээр татна.
+    if (ent(this.xref, num).kind !== ENT_USE || ent(this.xref, num).gen !== 0) throw errPDFSyntax();
     const o = this.get(num);
     const off = ent(this.xref, num).off;
     const cached = this.budget.stms.get(off);
@@ -874,6 +882,7 @@ export function openView(b: Uint8Array, budget: PdfBudget): PdfView {
   let off = p.startxref();
   if (off === undefined || !allGapSpace(b.subarray(p.pos))) throw errPDFSyntax();
   const seen = new Set<number>();
+  const starts = new Set<number>();
   for (;;) {
     if (v.sections.length === MAX_XREF_SECTIONS || seen.has(off) || off >= b.length) throw errPDFSyntax();
     seen.add(off);
@@ -882,28 +891,42 @@ export function openView(b: Uint8Array, budget: PdfBudget): PdfView {
     // /Encrypt: шифрлэгдсэн объектыг харьцуулж чадахгүй. /XRefStm (hybrid) нь hybrid()-д нийлүүлэгдсэн; түүний stream
     // гинжийн өөр хэсэгтэй (эсвэл өөр /XRefStm-тэй) давхцвал аль хэсгийнх нь вэ гэдэг уншигчаас хамаарна.
     if (dget(sec.trailer, "Encrypt") !== null) throw errPDFSyntax();
-    if (sec.stmStart !== 0) {
-      if (seen.has(sec.stmStart)) throw errPDFSyntax();
-      seen.add(sec.stmStart);
+    // starts — хэсэг ба /XRefStm stream-ийн зай алгассан бодит эхлэл: /Prev-ийн түүхий байрлал (зайтай) ба /XRefStm нэг
+    // объектыг хоёр өөр хэсэг болгон уншуулахгүй.
+    for (const at of [sec.start, sec.stmStart]) {
+      if (at === 0) continue;
+      if (starts.has(at)) throw errPDFSyntax();
+      starts.add(at);
     }
     if (!sec.trailer.has("Prev")) break;
     const prev = dget(sec.trailer, "Prev");
     if (!isInt(prev) || prev < 0n || prev >= BigInt(b.length)) throw errPDFSyntax();
     off = Number(prev);
   }
-  for (const sec of v.sections) {
-    for (const [num, e] of sec.ents) if (!v.xref.has(num)) v.xref.set(num, e);
-  }
+  const from = new Map<number, number>(); // дугаар → v.xref-ийн мөрийг өгсөн хэсгийн индекс
+  v.sections.forEach((sec, i) => {
+    for (const [num, e] of sec.ents) {
+      if (!v.xref.has(num)) {
+        v.xref.set(num, e);
+        from.set(num, i);
+      }
+    }
+  });
   // Hybrid-ийн stream-д л бичигдсэн чөлөөт мөр нь хуучин хэсгийн ашиглагдаж буй объектыг нууж байвал уншигчид зөрнө:
   // spec-ийн дагуу (энэ validator) null, mobile/Java reader хуучин объектыг уншина (stream-ийн free мөрийг алгасдаг).
   // Аль нь ч «зөв» биш тул татгалзана (ca-eidmongolia-mn docs/specs/hybrid-xref.md §R4; pdf/hybrid.ts).
-  const hs = v.sections.map((sec) => ({ stmFree: sec.stmFree, mentions: (n: number) => sec.ents.has(n), inUse: (n: number) => inUse(ent(sec.ents, n)) }));
+  const hs = v.sections.map((sec, i) => ({
+    stmFree: sec.stmFree,
+    winner: (n: number) => from.get(n) === i,
+    inUseNums: () => [...sec.ents].filter(([, e]) => inUse(e)).map(([n]) => n),
+  }));
   if (streamFreeHidesOlder(hs)) throw errPDFSyntax();
   v.trailer = v.sections[0]!.trailer;
   const size = dget(v.trailer, "Size");
   if (!isInt(size)) throw errPDFSyntax();
+  // ObjStm доторх объектын агуулагч ч мөн /Size-аас доош (R1); доторх дараалал < /N-ийг get() шалгана.
   for (const [num, e] of v.xref) {
-    if (inUse(e) && (BigInt(num) >= size || num === 0)) throw errPDFSyntax();
+    if ((inUse(e) && (BigInt(num) >= size || num === 0)) || (e.kind === ENT_COMP && BigInt(e.off) >= size)) throw errPDFSyntax();
   }
   return v;
 }
