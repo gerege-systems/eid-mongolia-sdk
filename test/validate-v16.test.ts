@@ -432,9 +432,11 @@ test("structure pre-check: an object stream's first member is scanned once, howe
   assert.equal(structureRejects(doc), false);
 });
 
-test("reader: an xref subsection far beyond /Size is cut to /Size (sparse, no 2^24-row table)", () => {
+// ca-eidmongolia-mn docs/specs/hybrid-xref.md R1 «нэг /Size дүрэм»: уншигч /Size-аас дээших ашиглагдаж буй объектыг чимээгүй
+// таслахгүй — validator-тай ижил татгалзана (2^24 мөрийн хүснэгт үүсгэхгүй).
+test("reader: an in-use xref entry far beyond /Size is rejected (one /Size rule, no 2^24-row table)", () => {
   const doc = fxPDF(["<< /Type /Catalog >>"], "16777215 1\n0000000009 00000 n \n");
-  assert.equal(new I.Reader(doc).xref.length, 2);
+  assert.throws(() => new I.Reader(doc), (e: unknown) => e instanceof I.PdfError);
 });
 
 test("ENUMERATED reasons decode as Go: minimal DER, int32 (OCSP) / int64 (CRL)", () => {

@@ -19,7 +19,9 @@
   validator-ийн хүчингүй гэх файлд хэзээ ч гарын үсэг зурахгүй байх.
 - **Хаана:** `src/pades/pdf/hybrid.ts` (шинэ), `src/pades/pdf/reader.ts` (`validatorXref`), `src/pades/validate/pdfobj.ts`
   (`section`, `hybrid`, `xrefStream`, `objStm`, `openView`), `src/pades/validate/revisions.ts` (`structure`, `catalog`),
-  `test/validate-hybrid-xref.test.ts` (`npm test`-д нэмсэн), `test/fixtures/pades/hybrid-xref/` (01–30, CA-ийн
+  `test/validate-hybrid-xref.test.ts` (`npm test`-д нэмсэн); digitorus-ийн хуучин зан төлөвийг баталдаг тестүүд шинэ дүрэмд
+  нийцсэн (`validate-v16` /Size-аас дээш → татгалзана, `pades-pagetree` шинэ free мөр нууна / үл мэдэх төрөл татгалзана,
+  `pades-objstm` fuzz seed уншигчийн xref-ээр татгалзагдана), `test/fixtures/pades/hybrid-xref/` (01–30, CA-ийн
   `server/internal/validate/testdata/hybrid-xref/`-ээс байт-ижил хуулбар + README).
 - **Шалгасан:** PR-ийн CI (`npm test`, `lint`, compat); fixture-уудын sha256-г эх хувьтай тулгасан. Локалд тест/build
   ажиллуулаагүй.

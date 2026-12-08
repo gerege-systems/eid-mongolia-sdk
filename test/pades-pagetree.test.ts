@@ -272,11 +272,13 @@ function xrefStreamsDoc(type: number, f2: number): Uint8Array {
   return new Uint8Array(Buffer.from(s, "latin1"));
 }
 
-test("xref: a newer free xref-stream entry hides the older one; a classic free entry does not (Go read.go)", () => {
+// Уншигчийн xref = validator-ийн openView (ca-eidmongolia-mn docs/specs/hybrid-xref.md): шинэ free мөр (xref stream ба classic
+// хүснэгт хоёулаа) хуучин объектыг нууна; xref stream-ийн үл мэдэх мөрийн төрөл → татгалзана (өмнө нь digitorus хуучин мөрийг үлдээдэг байв).
+test("xref: a newer free entry (xref stream or classic table) hides the older one; an unknown row type is rejected", () => {
   const object5 = (doc: Uint8Array): V => new I.Reader(doc).resolve(I.NO_PTR, new I.PRef(5, 0));
   assert.ok(object5(xrefStreamsDoc(0, 0)).isNull(), "type 0 (free)");
   assert.ok(object5(xrefStreamsDoc(1, 0)).isNull(), "type 1 at offset 0");
-  assert.equal(Buffer.from(object5(xrefStreamsDoc(3, 0)).rawString()).toString("latin1"), "old", "unknown type: the older entry stays");
+  assert.throws(() => new I.Reader(xrefStreamsDoc(3, 0)), (e: unknown) => e instanceof I.PdfError, "unknown type");
   let s = "%PDF-1.4\n";
   const o1 = s.length;
   s += "1 0 obj\n<< /Type /Catalog >>\nendobj\n";
@@ -288,7 +290,7 @@ test("xref: a newer free xref-stream entry hides the older one; a classic free e
   const xb = s.length;
   s += `xref\n2 1\n0000000000 00001 f \ntrailer\n<< /Size 3 /Root 1 0 R /Prev ${xa} >>\nstartxref\n${xb}\n%%EOF\n`;
   const v = new I.Reader(new Uint8Array(Buffer.from(s, "latin1"))).resolve(I.NO_PTR, new I.PRef(2, 0));
-  assert.equal(Buffer.from(v.rawString()).toString("latin1"), "old");
+  assert.ok(v.isNull(), "classic free hides the older object");
 });
 
 test("occupancy: a stream listed many times in /Contents is inflated once per scan", { timeout: 120_000 }, () => {
