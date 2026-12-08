@@ -63,7 +63,9 @@ for (const [name, doc, want] of [
 ] as const) {
   test(`ObjStm/xref бүтэц: ${name} → ${want}`, async () => {
     assert.equal(await validateCode(doc), want);
-    if (want === "PDF_INVALID") assert.equal(await prepareCode(doc), "PDF_INVALID+structure");
+    // fuzz seed-ийн xref-ийг validator-ийн openView (уншигчийн xref, objects уншихаас өмнө) татгалздаг тул бүтцийн
+    // шалгалтын ObjStm граф уншигчгүй алгасагдана — татгалзалт мөн уншилтаас өмнө (PDF_INVALID).
+    if (want === "PDF_INVALID") assert.equal(await prepareCode(doc), name.startsWith("fuzz seed") ? "PDF_INVALID" : "PDF_INVALID+structure");
   });
 }
 

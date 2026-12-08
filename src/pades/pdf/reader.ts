@@ -3,8 +3,12 @@
 // эрэмбээр, Value нь «эх объектын заагч»-тай (ptr) — serialize шууд утгыг дахин бичиж, өөр объектынхыг "N G R"
 // заалтаар үлдээнэ; xref table (Prev гинж, /Size-аар таслах), xref stream (Prev гинж, /W, /Index, PNG Up predictor),
 // object stream (/Extends). Шифрлэлтийг уншихгүй (Prepare өмнө нь PDF_ENCRYPTED буцаана).
+// Xref (объект → байрлал) нь validator-ийн openView-оос (validate/pdfobj.ts; hybrid /XRefStm-ийн дүрэм pdf/hybrid.ts):
+// validator татгалзах баримтыг (R1–R8, ca-eidmongolia-mn docs/specs/hybrid-xref.md) уншигч нээхгүй, нээсэн баримтад
+// validator-ийн харах яг тэр объектуудыг харна — signer validator-ийн хүчингүй гэх файлд зурахгүй, extract ижил объект уншина.
 
 import { fromLatin1 } from "../bytes.js";
+import { ENT_COMP, ENT_USE, newPDFBudget, openView } from "../validate/pdfobj.js";
 import { InflateLimitError, zlibInflate } from "./inflate.js";
 
 export class PdfError extends Error {}
@@ -610,6 +614,30 @@ class ObjStmIndex {
   }
 }
 
+/**
+ * Validator-ийн xref (openView): татгалзсан бол PdfError. Урт = хамгийн их ашиглагдаж буй дугаар + 1 (openView-оор
+ * < /Size); free/байхгүй мөр = тэг мөр.
+ */
+function validatorXref(b: Uint8Array): Xref[] {
+  let view: ReturnType<typeof openView>;
+  try {
+    view = openView(b, newPDFBudget());
+  } catch (e) {
+    if (isOOM(e)) throw e;
+    // Validator-ийн аливаа алдаа (errPDFSyntax / errPDFLimit, Go panic-ийн порт, inflate) = татгалзсан.
+    throw new PdfError(`xref: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  let n = 0;
+  for (const [num, e] of view.xref) if ((e.kind === ENT_USE || e.kind === ENT_COMP) && num >= n) n = num + 1;
+  const xref: Xref[] = Array.from({ length: n }, ZERO_XREF);
+  for (const [num, e] of view.xref) {
+    if (num >= n) continue;
+    if (e.kind === ENT_USE) xref[num] = { ptr: { id: num, gen: e.gen }, inStream: false, stream: NO_PTR, offset: e.off };
+    else if (e.kind === ENT_COMP) xref[num] = { ptr: { id: num, gen: 0 }, inStream: true, stream: { id: e.off, gen: 0 }, offset: e.idx };
+  }
+  return xref;
+}
+
 /** digitorus pdf.Reader. */
 export class Reader {
   xref: Xref[] = [];
@@ -649,6 +677,7 @@ export class Reader {
       x.unreadToken(tok);
       this.readXrefStream(x);
     } else throw new PdfError("malformed PDF: cross-reference table not found");
+    this.xref = validatorXref(b);
   }
 
   trailerValue(): Value {
