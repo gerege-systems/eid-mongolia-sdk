@@ -85,6 +85,7 @@ const REJECTS = [
   "27-plain-subsection-1-free.pdf",
   "29-hybrid-stm-indirect-length.pdf",
   "30-plain-size-real.pdf",
+  "31-hybrid-stm-predictor-colors2-bpc16.pdf",
 ];
 // Объект 5 = ObjStm 6 доторх Helvetica (Word хэлбэр); 24 — hybrid биш хяналт, 28 — ObjStm 6-ийн үе 1 (5-ыг уншихгүй).
 const HELVETICA = ["01-hybrid-base.pdf", "02-hybrid-signed-mobile.pdf", "04-hybrid-same-entry.pdf", "07-hybrid-later-modifies.pdf"];
