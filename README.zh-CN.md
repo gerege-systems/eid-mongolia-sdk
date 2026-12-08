@@ -877,50 +877,9 @@ Calibri / Cambria / Courier New 的 Liberation / Carlito / Caladea 替代字体�
 运行不再下载、取消、没有 COEP 的页面。在移动浏览器中，147 MB 的 WASM 需要大量内存——在性能较弱的
 手机上可能崩溃。
 
-## 3f. 通过电子邮件发送已签名文件——`eid.share()`（`SIGN` 权限）
+## 3f. 通过电子邮件发送已签名文件——已移除（0.53.0）
 
-将您已签名的 PDF 作为附件发送给下一位签名人 / 收件人（`POST /share`）。CA **不会保存**该文件：它会检查
-文件是否带有有效的 eID 签名，发送后即丢弃。每位收件人收到单独的一封邮件。
-
-> 在 CA 上始终开启（自 2026-10-16 起不再有开关）。限制和配额请从 `await eid.shareInfo()` 读取；
-> 若 `enabled` 为 false，则邮件服务暂未配置（503）。
-
-```ts
-import { ShareError } from "@gerege-systems/eid-mongolia-sdk";
-
-const info = await eid.shareInfo(); // { enabled, maxFileBytes, maxRecipients, quota: { perRPHour, perRPDay, perRecipientDay }, … }
-if (info.enabled) {
-  try {
-    const r = await eid.share({
-      file: signedPdf,                 // Uint8Array | ArrayBuffer | Blob/File; ≤ 3 080 192 字节
-      filename: "合同.pdf",           // 须带 .pdf 扩展名；默认为 File 的名称或 document.pdf
-      to: ["next@example.mn"],         // 1–5 个，不可重复
-      subject: "合同——签名",   // ≤ 150; CA 会添加“‹RP 名称›: …”前缀
-      message: "请添加第二个签名", // ≤ 1000
-      lang: "mn",                      // mn | en
-    });
-    console.log(r.sent, r.sha256, r.signatures, r.docID); // docID——若已在 CA 登记（邮件中会带 verify 链接）
-  } catch (e) {
-    if (e instanceof ShareError) {
-      // e.code: ShareErrorCode; 422 → e.reason; 502 → e.sent / e.failed / e.recipients ("sent" | "failed", 按 to 的顺序)
-    }
-    throw e;
-  }
-}
-```
-
-| HTTP | `ShareError.code` | 说明 |
-|---|---|---|
-| 400 | `REQUEST_INVALID`, `FILE_EMPTY`, `RECIPIENT_REQUIRED`, `TOO_MANY_RECIPIENTS`, `RECIPIENT_INVALID`, `RECIPIENT_DUPLICATE` | 字段错误 |
-| 413 | `FILE_TOO_LARGE` | 文件 / 邮件超过限制 |
-| 415 | `FILE_TYPE_NOT_SUPPORTED` | 不是 PDF（扩展名、Content-Type、`%PDF-` 三者必须一致），无法解析或已加密的 PDF |
-| 422 | `FILE_NOT_SIGNED` | `.reason`：`no_signature` \| `invalid` \| `untrusted` |
-| 429 | `RATE_LIMITED` | 配额；`.retryAfterMs`、`.retryable` |
-| 502 | `MAIL_FAILED` | `.sent`、`.failed`、`.recipients`——仅重新发送 `failed` 的 |
-| 503 | `MAIL_UNAVAILABLE`、`VALIDATOR_UNAVAILABLE`、`VALIDATOR_BUSY`（`SHARE_DISABLED`——旧版 CA） | 配置 / 负载（`VALIDATOR_*`——Retry-After） |
-
-401 → `AuthenticationError`，403（没有 SIGN 权限、IP/mTLS）→ `ForbiddenError`。配额：每个 RP 每小时 300 / 每天 3000 次请求，
-每位收件人每天 10 封邮件（实际值请取自 `shareInfo().quota`）。超时默认 150 s（`timeoutMs`）。
+`eid.share()`、`eid.shareInfo()` 和 `ShareError` 已在 0.53.0 中移除：CA 已于 2026-12-08 移除其 `POST /share` 服务（404）。
 
 ## 3g. 验证已签名的 PDF——`@gerege-systems/eid-mongolia-sdk/validate`（0.20.0）
 
@@ -1465,7 +1424,6 @@ OK。因此 `ResponseValidator` 会：
 | `NoSigningCertificateError` | 409 `NO_SIGNING_CERTIFICATE`——没有签名证书 / 设备（sign、cert-choice start）；`ApiError` 的子类 |
 | `CertChoiceInvalidError` | 409 `CERT_CHOICE_INVALID`——linked sign 的 certificate-choice 无效；`ApiError` 的子类 |
 | `RequestInvalidError` | 400 `REQUEST_INVALID`——请求有误（如缺少 `linkedSessionID`）；`ApiError` 的子类 |
-| `ShareError` | `share()` 的 4xx/5xx（401/403 除外）——`.code`（`ShareErrorCode`）、`.reason`（422）、`.sent`/`.failed`/`.recipients`（502）；`ApiError` 的子类 |
 | `ApiError` | 其他 HTTP 错误（`.status`、`.body`、服务器的 `.code`、`.retryAfterMs`、`.headers`、`.retryable`——如 404 `ORG_NOT_FOUND`） |
 | `ResponseTooLargeError` | 响应超过 SDK 限制（JSON 4 MiB）——`.op`、`.limit` |
 | `NetworkError` | 超时/网络（`.op`——不含标识信息的路径，`.timeout`） |

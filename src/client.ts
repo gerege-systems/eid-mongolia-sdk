@@ -7,7 +7,6 @@
 //   client.person    — иргэний PKI самбар (PKI_READ): гэрчилгээ, төхөөрөмж, үйл ажиллагаа, тоо, хүүхдүүд
 //   client.qr        — «Миний QR» (биечлэн шалгах): иргэний QR → «Миний мэдээлэл» (иргэний PIN2 PS256 JWS, x5c)
 //   client.token     — USB токены гэрчилгээ олголт (TOKEN_ISSUE) ба токеноор нэвтрэлт (AUTH)
-//   client.share()   — гарын үсэгтэй файлыг имэйлээр дамжуулах (SIGN; `shareInfo()` — discovery-ийн туг, хязгаар)
 //   client.session   — үр дүн poll хийх (long-poll)
 //   client.validator — хариуг крипто-баталгаажуулах (cert chain + signature)
 //
@@ -37,7 +36,6 @@ import { SealApi } from "./seal.js";
 import { PersonApi } from "./person.js";
 import { TokenApi } from "./token.js";
 import { QrApi, type QrConfig } from "./myqr.js";
-import { shareFile, shareInfo, type ShareInfo, type ShareInput, type ShareResult } from "./share.js";
 import { ResponseValidator, type TrustConfig } from "./validator.js";
 import type { CertificateLevel, RpCredentials } from "./types.js";
 
@@ -169,20 +167,5 @@ export class EidClient {
   /** {@link SignApi.registerSignature} — `pades.complete()`-ийн CMS-ийг CA-д бүртгэнэ (`POST /pdf/signatures`). */
   registerSignature(input: RegisterSignatureInput): Promise<RegisterSignatureResult> {
     return this.sign.registerSignature(input);
-  }
-
-  /**
-   * `POST /share` (SIGN эрх) — гарын үсэгтэй файлыг (PDF, eID-ийн хүчинтэй гарын үсэгтэй) 1–5 хүлээн авагч руу
-   * имэйлээр, хавсралтаар илгээнэ; CA файлыг хадгалахгүй. Алдаа: `ShareError` (`code`, 422-д `reason`, 502-д
-   * `sent`/`failed`/`recipients`), 401 AuthenticationError, 403 ForbiddenError. Имэйл/шалгагч тохируулаагүй бол 503
-   * MAIL_UNAVAILABLE / VALIDATOR_UNAVAILABLE (хуучин CA: SHARE_DISABLED) — {@link shareInfo}-оор урьдчилан шалга.
-   */
-  share(input: ShareInput): Promise<ShareResult> {
-    return shareFile(this.http, input);
-  }
-
-  /** Discovery (`/.well-known/eid`)-ийн `share` блок: `enabled`, формат, хязгаар, квот. */
-  shareInfo(): Promise<ShareInfo> {
-    return shareInfo(this.http);
   }
 }

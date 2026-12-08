@@ -25,7 +25,6 @@ export {
   SEAL_REGISTER_FIELDS,
   SEAL_REQUEST_FIELDS,
   SEAL_RESERVATION_FIELDS,
-  SHARE_FORM_FIELDS,
 } from "./contract.js";
 export { SessionApi, parseSessionResult, personMatchesCertificate, DEFAULT_MAX_WAIT_MS, WAIT_GRACE_MS } from "./session.js";
 export { OrganizationApi } from "./organization.js";
@@ -45,16 +44,6 @@ export {
   type SealWaitOptions,
   type SealResult,
 } from "./seal.js";
-export {
-  ShareError,
-  SHARE_ERROR_CODES,
-  DEFAULT_SHARE_TIMEOUT_MS,
-  type ShareErrorCode,
-  type ShareNotSignedReason,
-  type ShareInput,
-  type ShareResult,
-  type ShareInfo,
-} from "./share.js";
 export {
   PersonApi,
   type TokenOrganization,
