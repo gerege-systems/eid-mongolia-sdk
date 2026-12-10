@@ -20,7 +20,7 @@
 // APPROVED хүртэл асууна. Эрх цуцлагдтал (захирал eID аппаас, эсвэл оператор) хүчинтэй. Биллинг тооцохгүй.
 
 import { X509Certificate } from "node:crypto";
-import { RP_ROUTES, SEAL_GRANT_REQUEST_FIELDS, SEAL_REGISTER_FIELDS, SEAL_REQUEST_FIELDS, SEAL_RESERVATION_FIELDS, routePath } from "./contract.js";
+import { RP_ROUTES, SEAL_BATCH_ITEM_FIELDS, SEAL_GRANT_REQUEST_FIELDS, SEAL_REGISTER_FIELDS, SEAL_REQUEST_FIELDS, SEAL_RESERVATION_FIELDS, routePath } from "./contract.js";
 import { hashLen } from "./crypto.js";
 import { ApiError, SealCertificateRequestError, SealGrantRequestError, ValidationError } from "./errors.js";
 import type { Http } from "./http.js";
@@ -127,6 +127,34 @@ export interface SealResult {
   sealedAt: string;
   raw: unknown;
 }
+
+/** `POST /seal/{orgEtsi}/batch`-ийн нэг item (CA `dto.SealBatchItem`). */
+export interface SealBatchItem {
+  digest: Uint8Array;
+  /** Анхдагч SHA-256. */
+  hashAlgorithm?: HashAlgorithm;
+  /** QR нөөц ({@link SealApi.sealForDocument}-тэй ижил): `docId` + `revIndex` хоёулаа эсвэл аль нь ч үгүй; зөвхөн SHA-256. */
+  docId?: string;
+  revIndex?: number;
+}
+
+/** `POST /seal/{orgEtsi}/batch` (CA `dto.SealBatchResponse`). */
+export interface SealBatchResult {
+  orgEtsi: string;
+  /** `signatures[i]` нь `items[i]`-ийн гарын үсэг (ижил дараалал). */
+  signatures: { signature: Uint8Array; signatureAlgorithm: string }[];
+  /** Тамгалсан гэрчилгээ (DER) — бүх гарын үсэгт нийтлэг, нэг удаа. */
+  certificate: Uint8Array;
+  certificateLevel: CertificateLevel | string;
+  /** RFC 3339. */
+  sealedAt: string;
+  raw: unknown;
+}
+
+/** `sealBatch`-ийн нэг хүсэлтэд орох item-ийн дээд тоо (CA). */
+export const SEAL_BATCH_MAX_ITEMS = 100;
+/** `sealBatch`-ийн HTTP хугацаа — CA 60 с-д дуусаагүй бол 503 `SEAL_BATCH_TIMEOUT`. */
+const SEAL_BATCH_TIMEOUT_MS = 70_000;
 
 const rec = (v: unknown): Record<string, unknown> => (v && typeof v === "object" ? (v as Record<string, unknown>) : {});
 const b64 = (s: unknown, what: string): Uint8Array => {
@@ -514,6 +542,71 @@ export class SealApi {
    */
   async seal(orgEtsi: string, digest: Uint8Array, hashAlgorithm: HashAlgorithm = "SHA-256"): Promise<SealResult> {
     return this.sealDigest(orgEtsi, digest, hashAlgorithm);
+  }
+
+  /**
+   * `POST /seal/{orgEtsi}/batch` `{items:[{digest, hashType?, docId?, revIndex?}]}` — 1…{@link SEAL_BATCH_MAX_ITEMS} digest-ийг
+   * нэг хүсэлтээр тамгална (`SEAL:<orgEtsi>` эрх, алдаа нь {@link seal}-тэй ижил). Item бүрийг {@link seal} / {@link
+   * sealForDocument}-тэй ижил дүрмээр сүлжээнд гарахаас өмнө шалгана (digest урт, docId жижиг UUID + revIndex 1–16, SHA-256).
+   * `signatures[i]` — `items[i]`-ийн гарын үсэг; бүгдийг хариуны гэрчилгээгээр (e-Seal профайл) digest бүр дээр шалгана,
+   * нэг нь таарахгүй бол ValidationError. Бүгд эсвэл юу ч биш: 400 {@link RequestInvalidError} (`items[i]: …` — буруу /
+   * давхардсан digest, 0 эсвэл >100 item, бие >64 KiB) — юу ч тамгалагдаагүй; 503 `SEAL_BATCH_TIMEOUT` (60 с-д дуусаагүй,
+   * юу ч тамгалагдаагүй — бүхлээр нь эсвэл жижгээр давт); 429 `RATE_LIMITED` (RP-д минутад 300 digest, digest тутамд
+   * тоологдоно; үлдэгдэл квотоос том багц бүхлээрээ татгалзагдана; `retryAfterMs`).
+   */
+  async sealBatch(orgEtsi: string, items: readonly SealBatchItem[]): Promise<SealBatchResult> {
+    if (!Array.isArray(items) || items.length < 1 || items.length > SEAL_BATCH_MAX_ITEMS) {
+      throw new ValidationError(`sealBatch: items 1–${SEAL_BATCH_MAX_ITEMS} байх ёстой`);
+    }
+    const body = items.map((it, i) => {
+      const alg = it?.hashAlgorithm ?? "SHA-256";
+      if (!["SHA-256", "SHA-384", "SHA-512"].includes(alg)) throw new ValidationError(`sealBatch: items[${i}] дэмжигдээгүй hashAlgorithm ${alg}`);
+      if (!(it.digest instanceof Uint8Array) || it.digest.length !== hashLen(alg)) {
+        throw new ValidationError(`sealBatch: items[${i}].digest нь ${alg}-ийн урт (${hashLen(alg)} байт) байх ёстой`);
+      }
+      const o: Record<string, string | number> = { digest: Buffer.from(it.digest).toString("base64"), hashType: alg.replace("-", "") };
+      if (it.docId !== undefined || it.revIndex !== undefined) {
+        if (alg !== "SHA-256" || !SEAL_UUID_RE.test(it.docId ?? "") || !Number.isInteger(it.revIndex) || (it.revIndex as number) < 1 || (it.revIndex as number) > 16) {
+          throw new ValidationError(`sealBatch: items[${i}] docId жижиг үсгийн UUID, revIndex 1–16, зөвхөн SHA-256`);
+        }
+        o.docId = it.docId as string;
+        o.revIndex = it.revIndex as number;
+      }
+      for (const k of Object.keys(o)) if (!(SEAL_BATCH_ITEM_FIELDS as readonly string[]).includes(k)) throw new ValidationError(`sealBatch: дотоод: үл мэдэгдэх талбар ${k}`);
+      return o;
+    });
+    const raw = await this.http.post(routePath(RP_ROUTES.sealBatch, orgEtsi), { items: body }, SEAL_BATCH_TIMEOUT_MS);
+    const r = rec(raw);
+    const cert = rec(r.cert);
+    const sigs = Array.isArray(r.signatures) ? r.signatures : [];
+    if (sigs.length !== items.length) throw new ValidationError(`seal: signatures ${sigs.length}, хүлээсэн ${items.length}`);
+    const certificate = b64(cert.value, "cert.value");
+    let x: X509Certificate;
+    try {
+      x = new X509Certificate(Buffer.from(certificate));
+    } catch (e) {
+      const err = new ValidationError("seal: cert задарсангүй");
+      (err as { cause?: unknown }).cause = e;
+      throw err;
+    }
+    if (!isSealCertificate(x)) throw new ValidationError("seal: хариуны гэрчилгээ e-Seal биш (KeyUsage)");
+    const signatures = sigs.map((s, i) => {
+      const sig = rec(s);
+      const signature = b64(sig.value, `signatures[${i}].value`);
+      const it = items[i]!;
+      if (x.publicKey.asymmetricKeyType !== "ec" || !verifyPrehashedSignature(Buffer.from(it.digest), String(sig.value), x.publicKey, "ecdsa-with-SHA256", it.hashAlgorithm ?? "SHA-256")) {
+        throw new ValidationError(`seal: signatures[${i}] digest-тэй таарсангүй`);
+      }
+      return { signature, signatureAlgorithm: String(sig.signatureAlgorithm ?? "") };
+    });
+    return {
+      orgEtsi: String(r.orgEtsi ?? orgEtsi),
+      signatures,
+      certificate,
+      certificateLevel: String(cert.certificateLevel ?? ""),
+      sealedAt: String(r.sealedAt ?? ""),
+      raw,
+    };
   }
 
   private async sealDigest(orgEtsi: string, digest: Uint8Array, hashAlgorithm: HashAlgorithm, reservation?: Record<string, string | number>): Promise<SealResult> {

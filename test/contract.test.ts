@@ -117,6 +117,8 @@ test("Seal: discovery-ийн seal блок (issuanceEnabled / sealingEnabled / d
   lead("certificate_request", RP_ROUTES.sealCertificateRequestStatus);
   lead("certificate_get", RP_ROUTES.sealCertificate);
   lead("seal", RP_ROUTES.seal);
+  // CA PR #167 (2026-12-10): тамганы багц.
+  lead("seal_batch", RP_ROUTES.sealBatch);
   // CA V156 (RP-ийн санаачилсан тамганы эрх, 2026-11-20).
   lead("grant_request", RP_ROUTES.sealGrantRequest);
   lead("grant_status", RP_ROUTES.sealGrantStatus);

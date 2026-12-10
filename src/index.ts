@@ -21,6 +21,7 @@ export {
 } from "./sign.js";
 export {
   PDF_SIGNATURE_REGISTER_FIELDS,
+  SEAL_BATCH_ITEM_FIELDS,
   SEAL_GRANT_REQUEST_FIELDS,
   SEAL_REGISTER_FIELDS,
   SEAL_REQUEST_FIELDS,
@@ -43,6 +44,9 @@ export {
   type SealGrantRequestStatus,
   type SealWaitOptions,
   type SealResult,
+  type SealBatchItem,
+  type SealBatchResult,
+  SEAL_BATCH_MAX_ITEMS,
 } from "./seal.js";
 export {
   PersonApi,
