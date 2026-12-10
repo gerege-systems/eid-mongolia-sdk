@@ -48,6 +48,8 @@ export const RP_ROUTES = {
   sealGrantStatus: { method: "GET", path: "/seal/grants/{grantId}" },
   /** Байгууллагын тамга (CA `dto.SealRequest` `{digest, hashType}` → `dto.SealResponse`). */
   seal: { method: "POST", path: "/seal/{orgEtsi}" },
+  /** Тамганы багц (CA `dto.SealBatchRequest` `{items}` → `dto.SealBatchResponse`; 1…100 digest). */
+  sealBatch: { method: "POST", path: "/seal/{orgEtsi}/batch" },
   /** Тамганы PAdES бүртгэл (CA V158): `dto.SealRegisterRequest` → 201/200 `dto.PDFSignatureRegisterResponse`. */
   sealRegistrations: { method: "POST", path: "/seal/{orgEtsi}/registrations" },
 } as const satisfies Record<string, RpRoute>;
@@ -86,6 +88,9 @@ export const PDF_SIGNATURE_REGISTER_FIELDS = [
  * {@link SEAL_RESERVATION_FIELDS}. CA `DisallowUnknownFields`.
  */
 export const SEAL_REQUEST_FIELDS = ["digest", "hashType"] as const;
+
+/** `POST /seal/{orgEtsi}/batch`-ийн нэг item-ийн талбарууд (CA `dto.SealBatchItem`; CA `DisallowUnknownFields`). */
+export const SEAL_BATCH_ITEM_FIELDS = ["digest", "hashType", "docId", "revIndex"] as const;
 
 /** `sealForDocument`-ийн `POST /seal/{orgEtsi}` биед нэмэгдэх нөөцийн талбарууд (CA `dto.SealRequest` V158: хоёулаа эсвэл аль нь ч үгүй). */
 export const SEAL_RESERVATION_FIELDS = ["docId", "revIndex"] as const;

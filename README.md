@@ -1107,6 +1107,27 @@ const reg = await eid.seal.registerSealedPdf(org, done.sealRegistration!);
 | `RATE_LIMITED` / `STATE_UNAVAILABLE` | 429 / 503 | `ApiError.retryable`, `retryAfterMs` |
 | — | 403 | `ForbiddenError` — `SEAL:<orgEtsi>` эрхгүй |
 
+### Багц тамга — `eid.seal.sealBatch` (Unreleased, CA 2026-12-10)
+
+```ts
+const r = await eid.seal.sealBatch("NTRMN-6235972", [
+  { digest: sha256(doc1) },
+  { digest: sha256(doc2), docId, revIndex: 1 }, // QR нөөц (`sealForDocument`-тэй ижил)
+]);
+r.signatures[0].signature; // `items[0]`-ийн ECDSA гарын үсэг (DER); дараалал хадгалагдана
+r.certificate;             // нэг удаа, бүх гарын үсэгт нийтлэг
+```
+
+- `POST /seal/{orgEtsi}/batch` `{items:[{digest, hashType?, docId?, revIndex?}]}` — 1…100 digest нэг хүсэлтээр
+  (`SEAL:<orgEtsi>` эрх, алдаа `seal`-тэй ижил). Item бүрийн digest урт / `docId` + `revIndex` (SHA-256) сүлжээнд гарахаас
+  өмнө шалгагдана; 0 эсвэл >100 item → `ValidationError`.
+- `signatures[i]` нь `items[i]`-ийнх. Гарын үсэг бүрийг хариуны гэрчилгээгээр (e-Seal профайл) digest бүр дээр шалгана —
+  таарахгүй бол `ValidationError`.
+- Бүгд эсвэл юу ч биш: **400 `REQUEST_INVALID`** (`items[i]: …` — буруу / давхардсан digest, бие >64 KiB) →
+  `RequestInvalidError`; **503 `SEAL_BATCH_TIMEOUT`** (60 с-д дуусаагүй) → `ApiError`, юу ч тамгалагдаагүй — бүхлээр нь
+  эсвэл жижгээр давт; **429 `RATE_LIMITED`** — RP-д минутад 300 **digest** (багц үлдэгдэл квотоос том бол бүхлээрээ
+  татгалзана; `retryAfterMs`). 403 / 409 / `SEAL_SERVICE_DISABLED` нь `seal`-тэй ижил.
+
 ### Тамганы эрх хүсэх — RP-ийн санаачилсан (0.47.0)
 
 Операторгүйгээр: танай системд байгууллагын **Гүйцэтгэх захирал**-ыг eID-ээр нэвтрүүлж (AUTHENTICATION session), тэр

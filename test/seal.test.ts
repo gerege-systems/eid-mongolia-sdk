@@ -12,7 +12,10 @@ import {
   ApiError,
   EidClient,
   ForbiddenError,
+  RequestInvalidError,
   OrgNotActiveError,
+  SEAL_BATCH_ITEM_FIELDS,
+  SEAL_BATCH_MAX_ITEMS,
   SEAL_ERROR_CODES,
   SEAL_REQUEST_FIELDS,
   SealApproverUnavailableError,
@@ -115,6 +118,93 @@ test("seal.seal — 403 (SEAL эрхгүй) ForbiddenError, 429 ApiError retryab
     client(() => ({ status: 429, body: { error: "хэт олон хүсэлт", code: "RATE_LIMITED" }, headers: { "Retry-After": "7" } })).eid.seal.seal("NTRMN-6235972", DTBS),
     (e: unknown) => e instanceof ApiError && e.status === 429 && e.retryable && e.retryAfterMs === 7000,
   );
+});
+
+/** CA dto.SealBatchResponse. */
+const batchResponse = (sigs: Uint8Array[], cert: Uint8Array) => ({
+  orgEtsi: "NTRMN-6235972",
+  signatures: sigs.map((s) => ({ value: b64(s), signatureAlgorithm: "ecdsa-with-SHA256" })),
+  cert: { value: b64(cert), certificateLevel: "QUALIFIED" },
+  sealedAt: "2026-12-10T04:05:06Z",
+});
+
+test("seal.sealBatch — POST /seal/{orgEtsi}/batch {items}, signatures[i] ↔ items[i], гэрчилгээ нэг удаа", async () => {
+  const { eid, calls } = client(() => ({ body: batchResponse([SIG, SIG, SIG], SEAL) }));
+  const docId = "0b9f6c1e-7d0e-4d77-9d2a-3a1f2b4c5d6e";
+  const r = await eid.seal.sealBatch("NTRMN-6235972", [{ digest: DTBS }, { digest: DTBS, hashAlgorithm: "SHA-256" }, { digest: DTBS, docId, revIndex: 2 }]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.url, "https://rp.eidmongolia.mn/seal/NTRMN-6235972/batch");
+  assert.equal(calls[0]!.method, "POST");
+  assert.equal(calls[0]!.auth, "Bearer rp_sk_x");
+  const items = calls[0]!.body.items as Record<string, unknown>[];
+  assert.deepEqual(Object.keys(calls[0]!.body), ["items"]);
+  assert.deepEqual(items, [
+    { digest: b64(DTBS), hashType: "SHA256" },
+    { digest: b64(DTBS), hashType: "SHA256" },
+    { digest: b64(DTBS), hashType: "SHA256", docId, revIndex: 2 },
+  ]);
+  for (const it of items) for (const k of Object.keys(it)) assert.ok((SEAL_BATCH_ITEM_FIELDS as readonly string[]).includes(k), k);
+  assert.equal(r.signatures.length, 3);
+  for (const s of r.signatures) {
+    assert.deepEqual(s.signature, SIG);
+    assert.equal(s.signatureAlgorithm, "ecdsa-with-SHA256");
+  }
+  assert.deepEqual(r.certificate, SEAL);
+  assert.equal(r.certificateLevel, "QUALIFIED");
+  assert.equal(r.sealedAt, "2026-12-10T04:05:06Z");
+  assert.equal(r.orgEtsi, "NTRMN-6235972");
+});
+
+test("seal.sealBatch — гарын үсэг item бүр дээр индексээр шалгагдана (дараалал солигдвол татгалзана)", async () => {
+  const other = new Uint8Array(32).fill(7);
+  // SIG нь зөвхөн DTBS-ийнх: items[1] нь өөр digest тул signatures[1] таарахгүй.
+  await assert.rejects(
+    client(() => ({ body: batchResponse([SIG, SIG], SEAL) })).eid.seal.sealBatch(ORG, [{ digest: DTBS }, { digest: other }]),
+    (e: unknown) => e instanceof ValidationError && /signatures\[1\]/.test(e.message),
+  );
+  await assert.rejects(
+    client(() => ({ body: batchResponse([SIG, SIG], SEAL) })).eid.seal.sealBatch(ORG, [{ digest: other }, { digest: DTBS }]),
+    (e: unknown) => e instanceof ValidationError && /signatures\[0\]/.test(e.message),
+  );
+  // тоо зөрсөн, тамга биш гэрчилгээ, хоосон хариу
+  await assert.rejects(client(() => ({ body: batchResponse([SIG], SEAL) })).eid.seal.sealBatch(ORG, [{ digest: DTBS }, { digest: DTBS }]), ValidationError);
+  await assert.rejects(client(() => ({ body: batchResponse([SIG], CITIZEN) })).eid.seal.sealBatch(ORG, [{ digest: DTBS }]), ValidationError);
+  await assert.rejects(client(() => ({ body: { orgEtsi: ORG, signatures: null, cert: null } })).eid.seal.sealBatch(ORG, [{ digest: DTBS }]), ValidationError);
+});
+
+test("seal.sealBatch — клиент талын татгалзалт: 0 / >100 item, digest урт, нөөц; сүлжээнд гарахгүй", async () => {
+  const { eid, calls } = client(() => ({ body: batchResponse([SIG], SEAL) }));
+  assert.equal(SEAL_BATCH_MAX_ITEMS, 100);
+  await assert.rejects(eid.seal.sealBatch(ORG, []), ValidationError);
+  await assert.rejects(eid.seal.sealBatch(ORG, Array.from({ length: 101 }, () => ({ digest: DTBS }))), ValidationError);
+  await assert.rejects(eid.seal.sealBatch(ORG, [{ digest: DTBS }, { digest: DTBS.subarray(1) }]), /items\[1\]/);
+  await assert.rejects(eid.seal.sealBatch(ORG, [{ digest: DTBS, hashAlgorithm: "SHA-384" }]), ValidationError);
+  await assert.rejects(eid.seal.sealBatch(ORG, [{ digest: DTBS, docId: "0B9F6C1E-7D0E-4D77-9D2A-3A1F2B4C5D6E", revIndex: 1 }]), ValidationError);
+  await assert.rejects(eid.seal.sealBatch(ORG, [{ digest: DTBS, docId: "0b9f6c1e-7d0e-4d77-9d2a-3a1f2b4c5d6e" }]), ValidationError);
+  await assert.rejects(eid.seal.sealBatch(ORG, [{ digest: DTBS, docId: "0b9f6c1e-7d0e-4d77-9d2a-3a1f2b4c5d6e", revIndex: 17 }]), ValidationError);
+  assert.equal(calls.length, 0);
+  // 100 item зөвшөөрөгдөнө
+  await assert.rejects(eid.seal.sealBatch(ORG, Array.from({ length: 100 }, () => ({ digest: DTBS }))), ValidationError); // хариуны тоо 1 ≠ 100
+  assert.equal(calls.length, 1);
+});
+
+test("seal.sealBatch — 400 REQUEST_INVALID items[i] → RequestInvalidError; 403, 429, 503 SEAL_BATCH_TIMEOUT, 409", async () => {
+  const body = (code: string, error = "x") => ({ error, code });
+  const e400 = await client(() => ({ status: 400, body: body("REQUEST_INVALID", "items[1]: digest давхардсан") }))
+    .eid.seal.sealBatch(ORG, [{ digest: DTBS }, { digest: DTBS }])
+    .catch((e: unknown) => e);
+  assert.ok(e400 instanceof RequestInvalidError && e400.status === 400 && /items\[1\]/.test(e400.body));
+  await assert.rejects(client(() => ({ status: 403, body: body("FORBIDDEN") })).eid.seal.sealBatch(ORG, [{ digest: DTBS }]), ForbiddenError);
+  await assert.rejects(
+    client(() => ({ status: 429, body: body("RATE_LIMITED"), headers: { "Retry-After": "9" } })).eid.seal.sealBatch(ORG, [{ digest: DTBS }]),
+    (e: unknown) => e instanceof ApiError && e.status === 429 && e.retryable && e.retryAfterMs === 9000,
+  );
+  await assert.rejects(
+    client(() => ({ status: 503, body: body("SEAL_BATCH_TIMEOUT") })).eid.seal.sealBatch(ORG, [{ digest: DTBS }]),
+    (e: unknown) => e instanceof ApiError && e.status === 503 && e.code === "SEAL_BATCH_TIMEOUT" && !(e instanceof SealServiceDisabledError),
+  );
+  await assert.rejects(client(() => ({ status: 409, body: body("SEAL_CERT_REVOKED") })).eid.seal.sealBatch(ORG, [{ digest: DTBS }]), SealCertRevokedError);
+  await assert.rejects(client(() => ({ status: 409, body: body("ORG_NOT_ACTIVE") })).eid.seal.sealBatch(ORG, [{ digest: DTBS }]), OrgNotActiveError);
 });
 
 test("seal.getCertificate — GET /seal/certificate/{orgEtsi} (dto.SealCertificateResponse)", async () => {

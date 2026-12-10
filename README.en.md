@@ -1111,6 +1111,27 @@ const reg = await eid.seal.registerSealedPdf(org, done.sealRegistration!);
 | `RATE_LIMITED` / `STATE_UNAVAILABLE` | 429 / 503 | `ApiError.retryable`, `retryAfterMs` |
 | — | 403 | `ForbiddenError` — no `SEAL:<orgEtsi>` permission |
 
+### Batch seal — `eid.seal.sealBatch` (Unreleased, CA 2026-12-10)
+
+```ts
+const r = await eid.seal.sealBatch("NTRMN-6235972", [
+  { digest: sha256(doc1) },
+  { digest: sha256(doc2), docId, revIndex: 1 }, // QR reservation (same as `sealForDocument`)
+]);
+r.signatures[0].signature; // ECDSA signature (DER) of `items[0]`; order is preserved
+r.certificate;             // once, shared by all signatures
+```
+
+- `POST /seal/{orgEtsi}/batch` `{items:[{digest, hashType?, docId?, revIndex?}]}` — 1…100 digests in one request (same
+  `SEAL:<orgEtsi>` permission and errors as `seal`). Each item's digest length and `docId` + `revIndex` (SHA-256 only) are
+  validated before any network call; 0 or >100 items → `ValidationError`.
+- `signatures[i]` belongs to `items[i]`. Every signature is verified against its digest with the returned certificate
+  (e-Seal profile) — a mismatch throws `ValidationError`.
+- All or nothing: **400 `REQUEST_INVALID`** (`items[i]: …` — invalid or duplicate digest, body >64 KiB) →
+  `RequestInvalidError`; **503 `SEAL_BATCH_TIMEOUT`** (not finished in 60 s) → `ApiError`, nothing sealed — retry the whole
+  batch or a smaller one; **429 `RATE_LIMITED`** — 300 **digests**/min per RP (a batch larger than the remaining quota is
+  rejected whole; `retryAfterMs`). 403 / 409 / `SEAL_SERVICE_DISABLED` are the same as `seal`.
+
 ### Requesting seal permission — RP-initiated (0.47.0)
 
 Without an operator: log the organization's **CEO** in through your system (an AUTHENTICATION session), and send the permission request with that

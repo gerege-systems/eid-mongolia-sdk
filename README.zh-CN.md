@@ -1099,6 +1099,26 @@ const reg = await eid.seal.registerSealedPdf(org, done.sealRegistration!);
 | `RATE_LIMITED` / `STATE_UNAVAILABLE` | 429 / 503 | `ApiError.retryable`、`retryAfterMs` |
 | — | 403 | `ForbiddenError`——没有 `SEAL:<orgEtsi>` 权限 |
 
+### 批量盖章——`eid.seal.sealBatch`（Unreleased，CA 2026-12-10）
+
+```ts
+const r = await eid.seal.sealBatch("NTRMN-6235972", [
+  { digest: sha256(doc1) },
+  { digest: sha256(doc2), docId, revIndex: 1 }, // QR 预留（同 `sealForDocument`）
+]);
+r.signatures[0].signature; // `items[0]` 的 ECDSA 签名（DER）；顺序保持
+r.certificate;             // 仅一次，所有签名共用
+```
+
+- `POST /seal/{orgEtsi}/batch` `{items:[{digest, hashType?, docId?, revIndex?}]}`——一次请求 1…100 个 digest（权限
+  `SEAL:<orgEtsi>` 与错误同 `seal`）。每个 item 的 digest 长度与 `docId` + `revIndex`（仅 SHA-256）在联网前校验；
+  0 个或 >100 个 item → `ValidationError`。
+- `signatures[i]` 对应 `items[i]`。每个签名都用返回的证书（e-Seal 配置）对其 digest 验证——不匹配则抛 `ValidationError`。
+- 要么全成功要么全不成功：**400 `REQUEST_INVALID`**（`items[i]: …`——无效或重复 digest、请求体 >64 KiB）→
+  `RequestInvalidError`；**503 `SEAL_BATCH_TIMEOUT`**（60 秒未完成）→ `ApiError`，未盖任何章——整批或缩小后重试；
+  **429 `RATE_LIMITED`**——每个 RP 每分钟 300 个 **digest**（超过剩余配额的批次整体拒绝；`retryAfterMs`）。
+  403 / 409 / `SEAL_SERVICE_DISABLED` 同 `seal`。
+
 ### 申请印章权限——由 RP 发起（0.47.0）
 
 无需运营方：让组织的**首席执行官（CEO）** 通过您的系统用 eID 登录（AUTHENTICATION session），再用该
