@@ -400,7 +400,8 @@ export class SealApi {
   /**
    * `POST /seal/{orgEtsi}` `{digest, hashType: "SHA256", docId, revIndex}` (CA V158) — {@link seal}-тэй ижил, нэмээд QR-тэй
    * тамганы баримтын нөөц: дардасны QR (`/verify/<docId>/<revIndex>`)-ийн байрлалыг өөр гарын үсгийн бүртгэлээс хамгаална
-   * (CA: бүртгэгдээгүй нөөц 7 хоног `DOC_ID_CONFLICT` / `DOC_ID_RESERVED`). Зөвхөн SHA-256 (32 байт) digest; docId жижиг
+   * (CA: бүртгэгдээгүй нөөц бусдыг 24 цаг `DOC_ID_CONFLICT` / `DOC_ID_RESERVED`-ээр хаана; бүртгэх эрх 7 хоног ч 24 цагаас
+   * хойш бүртгэвэл байрлалаа алдсан байж болно). Зөвхөн SHA-256 (32 байт) digest; docId жижиг
    * UUID, revIndex 1–16 — эс бөгөөс ValidationError (сүлжээгүй; CA 400 REQUEST_INVALID). Бүртгэлийн docID/revIndex нөөцөөс
    * өөр бол `registerSealedPdf` 409 `SEAL_DOC_MISMATCH`. `pades.sealPdf({qr: true})` дуудна.
    */
