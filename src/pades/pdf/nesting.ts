@@ -518,6 +518,8 @@ class Scan {
       this.xrefData(b.subarray(p), info);
       return;
     }
+    // ObjStm зургийн кодектой байдаггүй; reader лавлагааг кодекийн нэрээс өмнө resolve хийнэ (мөчлөг) — fail-closed.
+    if (info.parmsElemRefs.length > 0) throw new StructureError();
     if (info.filters === 0) {
       // шахаагүй ObjStm — өгөгдөл нь файлын үлдсэн хэсэг; ажлын тооцоонд шууд /Length (байвал)
       const data = b.subarray(p);
