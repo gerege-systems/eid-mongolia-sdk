@@ -380,6 +380,36 @@ test("structure pre-check: predictor /Columns caps and references (Go maxStreamC
   assert.equal(structureRejects(objstmPDF(plain4, "", " /DecodeParms << /Foo 1 0 R >>")), true, "xref /DecodeParms reference");
 });
 
+test("structure pre-check: a /DecodeParms array reference is accepted only for an image codec (Go TestCheckStructureImageParmsRef)", () => {
+  const cases: [string, string, boolean][] = [
+    ["scanner image: Flate + DCT, [null ref]", "/Filter [/FlateDecode /DCTDecode] /DecodeParms [null 2 0 R]", false],
+    ["/DecodeParms before /Filter", "/DecodeParms [null 2 0 R] /Filter [/FlateDecode /DCTDecode]", false],
+    ["single image codec", "/Filter [/JBIG2Decode] /DecodeParms [2 0 R]", false],
+    ["CCITT and JPX", "/Filter [/CCITTFaxDecode /JPXDecode] /DecodeParms [2 0 R 2 0 R]", false],
+    ["a direct parameter dictionary before the reference", "/Filter [/FlateDecode /DCTDecode] /DecodeParms [<< /Predictor 12 /Columns 8 >> 2 0 R]", false],
+    ["the reference belongs to FlateDecode", "/Filter [/FlateDecode /DCTDecode] /DecodeParms [2 0 R null]", true],
+    ["both elements, one FlateDecode", "/Filter [/DCTDecode /FlateDecode] /DecodeParms [2 0 R 2 0 R]", true],
+    ["other filter name", "/Filter [/LZWDecode] /DecodeParms [2 0 R]", true],
+    ["abbreviated filter name", "/Filter [/DCT] /DecodeParms [2 0 R]", true],
+    ["no /Filter", "/DecodeParms [2 0 R]", true],
+    ["/Filter is a name", "/Filter /DCTDecode /DecodeParms [2 0 R]", true],
+    ["/Filter is a reference", "/Filter 2 0 R /DecodeParms [2 0 R]", true],
+    ["/Filter holds a reference", "/Filter [2 0 R /DCTDecode] /DecodeParms [null 2 0 R]", true],
+    ["/Filter holds a null", "/Filter [null /DCTDecode] /DecodeParms [null 2 0 R]", true],
+    ["/Filter holds an array", "/Filter [[/FlateDecode] /DCTDecode] /DecodeParms [null 2 0 R]", true],
+    ["more parameters than filters", "/Filter [/DCTDecode] /DecodeParms [null 2 0 R]", true],
+    ["the last duplicate /Filter counts", "/Filter [/DCTDecode] /Filter [/FlateDecode] /DecodeParms [2 0 R]", true],
+    ["a duplicate /Filter null", "/Filter [/DCTDecode] /Filter null /DecodeParms [2 0 R]", true],
+    ["a scalar parameter element", "/Filter [/FlateDecode /DCTDecode] /DecodeParms [5 2 0 R]", true],
+    ["/Columns reference beside an image codec", "/Filter [/DCTDecode] /DecodeParms [<< /Columns 2 0 R >>]", true],
+    ["/Columns over the limit beside an image codec", "/Filter [/DCTDecode] /DecodeParms [<< /Columns 1048577 >>]", true],
+    ["/Type /ObjStm", "/Type /ObjStm /N 1 /First 4 /Filter [/DCTDecode] /DecodeParms [2 0 R]", true],
+    ["/Type /XRef", "/Type /XRef /Size 1 /W [1 1 1] /Filter [/DCTDecode] /DecodeParms [2 0 R]", true],
+  ];
+  for (const [name, dict, rejected] of cases)
+    assert.equal(structureRejects(fxPDF([`<< ${dict} /Length 4 >>\nstream\nabcd\nendstream`, "<< >>"])), rejected, name);
+});
+
 test("structure pre-check: a /Type /ObjStm container named by the xref with /Extends → PDF_INVALID", () => {
   assert.equal(structureRejects(objstmPDF("<< /Length 10 >>")), false);
   assert.equal(structureRejects(objstmPDF("<< /Length 10 >>", " /Extends 9 0 R")), true);
