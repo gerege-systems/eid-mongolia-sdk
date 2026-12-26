@@ -189,6 +189,9 @@ export const lost = {
   "тасарсан, мод бүтэн": { why: /^qpdf: .*EOF after endobj/, make: () => bytes(latin1(makePdf()).split("6 0 obj")[0]) },
   // qpdf файлын хэмжээ/3-аас их дугаартай объектыг xref-ээс чимээгүй хаядаг.
   "каталогийн объект алга (хэт том дугаар)": { why: /^missing: object 5000 0, needed by object 1 0$/, make: () => makePdf({ catalog: "/Names 5000 0 R", far: [5000, "<< /Dests << >> >>"] }) },
+  // qpdf ийм бичлэгийг лавлагаа гэж уншаад, хаясан объектыг нь чимээгүй null болгодог.
+  "лавлагааны дугаар олон тэгтэй": { why: /^missing: object 4 0 was not read completely$/, make: () => makePdf({ set: { 4: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> /XObject << /X 0000005000 0 R >> >> /Contents 5 0 R >>" }, far: [5000, stream("/Type /XObject /Subtype /Form /BBox [0 0 9 9]", "0 0 9 9 re f")], size: 3 }) },
+  "лавлагааны дугаар тэмдэгтэй": { why: /^missing: object 4 0 was not read completely$/, make: () => makePdf({ set: { 4: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> /XObject << /X +5000 0 R >> >> /Contents 5 0 R >>" }, far: [5000, stream("/Type /XObject /Subtype /Form /BBox [0 0 9 9]", "0 0 9 9 re f")], size: 3 }) },
   "Info алга": { why: /^missing: object 20 0, needed by the trailer$/, make: () => makePdf({ trailer: "/Info 20 0 R", size: 3 }) },
   "null-тай массив доторх алга болсон лавлагаа": { why: /^missing: object 20 0, needed by object 8 0$/, make: () => edit(directNull({ size: 3 }), "[null 9 0 R]", "[null 20 0 R]") },
   "hybrid, далд объект нь чөлөөт": { why: /^missing: object 8 0, needed by object 1 0$/, make: () => hybrid({ free: true }) },

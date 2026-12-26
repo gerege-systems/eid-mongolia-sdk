@@ -1366,7 +1366,7 @@ decompressed), the objects qpdf read, and the output are all checked: a signatur
 with a value → `SIGNED`; `/Encrypt` → `ENCRYPTED`; an object stream that cannot be decompressed, a damaged signature field or the
 AppendOnly bit of `/SigFlags` → `SIGNATURE_UNDECIDED`. An empty signature field is not an obstacle and stays in the copy. Limits: a file
 that lost every trace of its signature (cut off) cannot be recognised; conversely, these names inside text or an attachment can cause
-an unnecessary refusal.
+an unnecessary refusal. The app must show the repaired copy, because the copy follows the file's last `startxref`.
 
 `RepairError.code`: `UNSUPPORTED_ENVIRONMENT`, `INPUT_TOO_LARGE` (empty or too large), `OUTPUT_TOO_LARGE`, `ASSETS_UNAVAILABLE`
 (`retryable`; also when blocked by CSP), `SIGNED`, `ENCRYPTED`, `SIGNATURE_UNDECIDED`, `CONTENT_LOST`,

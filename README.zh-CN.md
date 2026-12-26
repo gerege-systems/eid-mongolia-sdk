@@ -1344,7 +1344,7 @@ try {
 **已签名和已加密的文件不会被修复**——重写会破坏之前的签名。原始文件（解压其 object stream）、qpdf 读取的对象以及输出都会被检查：
 签名字典、`/ByteRange`、`/Perms`、有值的签名字段 → `SIGNED`；`/Encrypt` → `ENCRYPTED`；无法解压的 object stream、损坏的签名字段、
 `/SigFlags` 的 AppendOnly 位 → `SIGNATURE_UNDECIDED`。空的签名字段不构成障碍，并保留在副本中。局限：签名痕迹完全丢失（被截断）的文件
-无法识别；反之，若这些名称出现在文本或附件中，可能会被不必要地拒绝。
+无法识别；反之，若这些名称出现在文本或附件中，可能会被不必要地拒绝。副本以文件中最后一个 `startxref` 为准，因此应用必须向用户展示修复后的副本。
 
 `RepairError.code`：`UNSUPPORTED_ENVIRONMENT`、`INPUT_TOO_LARGE`（为空或过大）、`OUTPUT_TOO_LARGE`、`ASSETS_UNAVAILABLE`（`retryable`；
 被 CSP 阻止时也是）、`SIGNED`、`ENCRYPTED`、`SIGNATURE_UNDECIDED`、`CONTENT_LOST`、`REVISION_UNDECIDED`、`TIMEOUT`、

@@ -463,7 +463,7 @@ namespace
     }
 
     // The references in the first object of `text`, except /Length (qpdf resolves it while reading). False if the object
-    // does not end.
+    // does not end or has a reference written in another way.
     bool
     references(std::string_view text, std::vector<QPDFObjGen>& out)
     {
@@ -484,7 +484,10 @@ namespace
                 }
                 continue;
             }
-            if (c == 'R' && numbers.size() >= 2 && (at + 1 == text.size() || is_break(text[at + 1]))) {
+            if (c == 'R' && (at + 1 == text.size() || is_break(text[at + 1]))) {
+                if (numbers.size() < 2) { // qpdf also accepts a sign and any number of leading zeros
+                    return false;
+                }
                 if (!length) {
                     out.emplace_back(numbers[numbers.size() - 2], numbers.back());
                 }

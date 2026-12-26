@@ -1361,6 +1361,7 @@ try {
 талбар → `SIGNED`; `/Encrypt` → `ENCRYPTED`; задрахгүй object stream, эвдэрсэн гарын үсгийн талбар, `/SigFlags`-ийн AppendOnly
 бит → `SIGNATURE_UNDECIDED`. Хоосон гарын үсгийн талбар саад болохгүй, хуулбарт үлдэнэ. Хязгаар: гарын үсгийн ул мөр бүхэлдээ
 устсан (тасарсан) файлыг таних боломжгүй; эсрэгээр эдгээр нэр текст эсвэл хавсралтад байвал илүүц татгалзаж болно.
+Хуулбар файлын сүүлийн `startxref`-ийг дагадаг тул апп иргэнд засварласан хуулбарыг заавал харуулна.
 
 `RepairError.code`: `UNSUPPORTED_ENVIRONMENT`, `INPUT_TOO_LARGE` (хоосон эсвэл хэт том), `OUTPUT_TOO_LARGE`, `ASSETS_UNAVAILABLE`
 (`retryable`; CSP-ээр хаагдсан ч), `SIGNED`, `ENCRYPTED`, `SIGNATURE_UNDECIDED`, `CONTENT_LOST`,
