@@ -18,7 +18,7 @@ RP-API v3, Smart-ID compatible. Full documentation: <https://developer.eidmongol
 npm install @gerege-systems/eid-mongolia-sdk
 ```
 
-Node.js ≥ 18 (global `fetch`, `node:crypto`) — every entry (`.`, `/browser`, `/button`, `/pades`; `/convert` is browser-only, §3e), tested in CI on Node 18 / 20 / 22.
+Node.js ≥ 18 (global `fetch`, `node:crypto`) — every entry (`.`, `/browser`, `/button`, `/pades`; `/convert` and `/repair` are browser-only, §3e, §3j), tested in CI on Node 18 / 20 / 22.
 `/pades` also works in modern browsers (Web Crypto).
 
 ## 1. Registering an RP
@@ -1317,6 +1317,61 @@ try {
 - `certificateLevel` (in `getCertificate` and `seal`'s response) comes from the certificate itself: `QSCD` if it has QcSSCD, otherwise
   `QUALIFIED`.
 
+## 3j. Repairing a structurally damaged PDF in the browser — `@gerege-systems/eid-mongolia-sdk/repair`
+
+Some PDFs open in viewers although their file structure is damaged: wrong xref offsets, a wrong trailer `/Size`, extra bytes before
+`%PDF`. `/pades` refuses such a file with `PDF_INVALID` (unchanged). `repairPdf` writes a clean copy with a WebAssembly build of
+[qpdf](https://github.com/qpdf/qpdf) 12.4.4 — **the file does NOT go to the server**.
+
+> **The signature is made on the REPAIRED COPY, not on the original file.** qpdf rewrites the file, so its bytes and hash differ
+> from the original. Tell the citizen that the file was damaged and that they will sign a repaired copy, show that copy (exactly
+> those bytes) and get their consent. The SDK never repairs on its own; `warnings` always contains `REPAIRED_COPY`. The SDK does not
+> check that the pages look the same.
+
+```bash
+npx eid-mongolia-repair-assets public/eid-repair      # at build time; do not commit to git
+```
+
+```ts
+import { repairPdf, RepairError } from "@gerege-systems/eid-mongolia-sdk/repair";
+import { PadesError, suggestPlacement } from "@gerege-systems/eid-mongolia-sdk/pades";
+
+try {
+  await suggestPlacement(pdf, rect);
+} catch (e) {
+  if (!(e instanceof PadesError) || e.code !== "PDF_INVALID") throw e;
+  const r = await repairPdf(pdf, { assetsBase: "/eid-repair/", signal: controller.signal });
+  await confirmRepairedCopy(r.pdf, r.warnings);       // the citizen looks at the copy and agrees
+  pdf = r.pdf;                                        // from here on ONLY the copy: prepare, preview, storage
+}
+```
+
+`repairPdf(file, { assetsBase, signal?, timeoutMs? })` → `{ pdf, pages, warnings }`. Each file gets a new Web Worker, terminated when it
+finishes, is aborted (`AbortError`) or exceeds `timeoutMs` (default 30 s, not counting the asset download). Input and output are each
+≤ 10 223 616 bytes (§3d `prepare`), WASM memory ≤ 256 MiB. The SDK runs the same structure check as `/pades` on the output and
+requires at least one page. Page content streams are copied unchanged.
+
+**Signed and encrypted files are not repaired** — a rewrite would destroy the earlier signature. The raw file (with its object streams
+decompressed), the objects qpdf read, and the output are all checked: a signature dictionary, `/ByteRange`, `/Perms` or a signature field
+with a value → `SIGNED`; `/Encrypt` → `ENCRYPTED`; an object stream that cannot be decompressed, a damaged signature field or the
+AppendOnly bit of `/SigFlags` → `SIGNATURE_UNDECIDED`. An empty signature field is not an obstacle and stays in the copy. Limits: a file
+that lost every trace of its signature (cut off) cannot be recognised; conversely, these names inside text or an attachment can cause
+an unnecessary refusal.
+
+`RepairError.code`: `UNSUPPORTED_ENVIRONMENT`, `INPUT_TOO_LARGE` (empty or too large), `OUTPUT_TOO_LARGE`, `ASSETS_UNAVAILABLE`
+(`retryable`; also when blocked by CSP), `SIGNED`, `ENCRYPTED`, `SIGNATURE_UNDECIDED`, `TIMEOUT`, `REPAIR_FAILED` (cut off, not a PDF).
+`warnings[].code`: `REPAIRED_COPY` (always), `DAMAGE_REPAIRED` (`count`, `details` — qpdf's messages; do not log them, they may contain
+parts of the document), `PDF_NEAR_LIMIT`.
+
+**On your host.** Serve the assets from the **same origin** as the page; COOP/COEP are not needed. `manifest.json` —
+`Cache-Control: no-cache`; `qpdf-<version>-<hash>/*` — `public, max-age=31536000, immutable`; `.br` / `.gz` copies are beside each file.
+CSP for the worker's `*.js`: `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'`. For the page, `worker-src 'self'; connect-src
+'self'` is enough (`'wasm-unsafe-eval'` only for the worker). Browsers: Chrome 95+, Firefox 100+, Safari 15.4+. Serve `NOTICE.txt` and
+`LICENSES.txt` with the assets (qpdf is Apache-2.0).
+
+**Origin of the WASM.** `scripts/qpdf-wasm/`: the official qpdf, zlib and libjpeg-turbo archives (sha256) and the emscripten image
+(digest) are pinned; CI and the Release workflow build it and compare the result with `SHA256SUMS`.
+
 ## 4. QR and same-device — device link v3
 
 The citizen scans the **QR** on another device's screen with their phone, or, if they opened the RP's site/app on the **same phone** as the eID app, a button
@@ -1482,6 +1537,7 @@ npm test              # build + node --test (pades golden — byte-identical to 
 npm run golden:check  # test/fixtures/pades/golden + src/pades/assets ↔ the pinned Go commit
 npm run size:pades    # the /pades browser bundle gzip ≤ 300 KB
 npm run test:convert-e2e   # /convert with real LibreOffice in Chromium (BROWSER=webkit — WebKit)
+npm run test:repair-e2e    # /repair with real qpdf WASM; first npm run build:qpdf-wasm (Docker)
 ```
 
 The `/pades` conformance fixtures (golden: the inputs, the test PKI's certificates, the fixed TSA/OCSP/CRL responses, the expected

@@ -18,7 +18,7 @@ RP-API v3, Smart-ID нийцтэй. Бүрэн баримт: <https://developer.
 npm install @gerege-systems/eid-mongolia-sdk
 ```
 
-Node.js ≥ 18 (global `fetch`, `node:crypto`) — бүх entry (`.`, `/browser`, `/button`, `/pades`; `/convert` зөвхөн хөтөч, §3e), CI-д Node 18 / 20 / 22-оор шалгагдана.
+Node.js ≥ 18 (global `fetch`, `node:crypto`) — бүх entry (`.`, `/browser`, `/button`, `/pades`; `/convert`, `/repair` зөвхөн хөтөч, §3e, §3j), CI-д Node 18 / 20 / 22-оор шалгагдана.
 `/pades` мөн орчин үеийн хөтөчид (Web Crypto) ажиллана.
 
 ## 1. RP бүртгүүлэх
@@ -1313,6 +1313,59 @@ try {
 - `certificateLevel` (`getCertificate`, `seal`-ийн хариу) нь гэрчилгээнээс өөрөөс нь: QcSSCD байвал `QSCD`, үгүй бол
   `QUALIFIED`.
 
+## 3j. Бүтэц нь эвдэрсэн PDF-ийг хөтөч дотор засах — `@gerege-systems/eid-mongolia-sdk/repair`
+
+Зарим PDF нээгддэг ч файлын бүтэц нь эвдэрсэн байдаг: xref-ийн буруу байрлал, trailer-ийн буруу `/Size`, `%PDF`-ийн өмнөх илүү
+байт. `/pades` ийм файлыг `PDF_INVALID` гэж татгалзана (энэ хэвээр). `repairPdf` нь
+[qpdf](https://github.com/qpdf/qpdf) 12.4.4-ийн WebAssembly build-ээр цэвэр хуулбар гаргана — **файл сервер рүү ОЧИХГҮЙ**.
+
+> **Гарын үсэг эх файлд биш, ЗАССАН ХУУЛБАРТ зурагдана.** qpdf файлыг дахин бичдэг тул байт, hash нь эхийнхээс өөр. Иргэнд
+> «файл эвдэрсэн байсан, засварласан хуулбарт гарын үсэг зурна» гэж хэлж, хуулбарыг (яг тэр байтуудыг) харуулаад зөвшөөрүүл.
+> SDK хэзээ ч өөрөө засахгүй; `warnings`-д `REPAIRED_COPY` үргэлж байна. Хуудасны харагдац ижил эсэхийг SDK шалгадаггүй.
+
+```bash
+npx eid-mongolia-repair-assets public/eid-repair      # build үед; git-д commit хийхгүй
+```
+
+```ts
+import { repairPdf, RepairError } from "@gerege-systems/eid-mongolia-sdk/repair";
+import { PadesError, suggestPlacement } from "@gerege-systems/eid-mongolia-sdk/pades";
+
+try {
+  await suggestPlacement(pdf, rect);
+} catch (e) {
+  if (!(e instanceof PadesError) || e.code !== "PDF_INVALID") throw e;
+  const r = await repairPdf(pdf, { assetsBase: "/eid-repair/", signal: controller.signal });
+  await confirmRepairedCopy(r.pdf, r.warnings);       // иргэн хуулбарыг үзээд зөвшөөрнө
+  pdf = r.pdf;                                        // цаашид ЗӨВХӨН хуулбар: prepare, харуулах, хадгалах
+}
+```
+
+`repairPdf(file, { assetsBase, signal?, timeoutMs? })` → `{ pdf, pages, warnings }`. Файл бүрд шинэ Web Worker; дууссан,
+цуцлагдсан (`AbortError`) эсвэл `timeoutMs` (анхдагч 30 с, asset татах хугацаа орохгүй) хэтэрсэн үед устна. Оролт, гаралт тус
+бүр ≤ 10 223 616 байт (§3d `prepare`), WASM санах ой ≤ 256 MiB. Гаралтыг SDK `/pades`-ийн ижил бүтцийн шалгалтаар дахин
+шалгаж, хуудас > 0 байхыг шаардана. Хуудасны агуулгын stream-үүд хувиралгүй хуулагдана.
+
+**Гарын үсэгтэй ба шифрлэгдсэн файлыг засахгүй** — дахин бичвэл өмнөх гарын үсэг эвдэрнэ. Түүхий файл (object stream-ийг
+задалж), qpdf-ийн уншсан объектууд, гаралт гурвыг шалгана: гарын үсгийн толь, `/ByteRange`, `/Perms`, утгатай гарын үсгийн
+талбар → `SIGNED`; `/Encrypt` → `ENCRYPTED`; задрахгүй object stream, эвдэрсэн гарын үсгийн талбар, `/SigFlags`-ийн AppendOnly
+бит → `SIGNATURE_UNDECIDED`. Хоосон гарын үсгийн талбар саад болохгүй, хуулбарт үлдэнэ. Хязгаар: гарын үсгийн ул мөр бүхэлдээ
+устсан (тасарсан) файлыг таних боломжгүй; эсрэгээр эдгээр нэр текст эсвэл хавсралтад байвал илүүц татгалзаж болно.
+
+`RepairError.code`: `UNSUPPORTED_ENVIRONMENT`, `INPUT_TOO_LARGE` (хоосон эсвэл хэт том), `OUTPUT_TOO_LARGE`, `ASSETS_UNAVAILABLE`
+(`retryable`; CSP-ээр хаагдсан ч), `SIGNED`, `ENCRYPTED`, `SIGNATURE_UNDECIDED`, `TIMEOUT`, `REPAIR_FAILED` (тасарсан, PDF биш).
+`warnings[].code`: `REPAIRED_COPY` (үргэлж), `DAMAGE_REPAIRED` (`count`, `details` — qpdf-ийн мессеж; баримтын хэсэг агуулж болох
+тул логлохгүй), `PDF_NEAR_LIMIT`.
+
+**Хост дээр.** Asset-ууд хуудастай **нэг origin** дээр; COOP/COEP хэрэггүй. `manifest.json` — `Cache-Control: no-cache`,
+`qpdf-<хувилбар>-<hash>/*` — `public, max-age=31536000, immutable`; `.br` / `.gz` хажууд нь бэлэн. `*.js`-д worker-ийн CSP:
+`default-src 'none'; script-src 'self' 'wasm-unsafe-eval'`. Хуудсанд `worker-src 'self'; connect-src 'self'` хангалттай
+(`'wasm-unsafe-eval'` зөвхөн worker-т). Хөтөч: Chrome 95+, Firefox 100+, Safari 15.4+. `NOTICE.txt`, `LICENSES.txt`-ийг asset-тай
+хамт үйлчил (qpdf — Apache-2.0).
+
+**WASM-ийн гарал.** `scripts/qpdf-wasm/`: qpdf, zlib, libjpeg-turbo-гийн албан ёсны архив (sha256), emscripten image (digest)
+бэхлэгдсэн; CI ба Release угсарч гаралтыг `SHA256SUMS`-тэй тулгана.
+
 ## 4. QR ба ижил төхөөрөмж — device link v3
 
 Иргэн өөр төхөөрөмжийн дэлгэц дээрх **QR**-ийг утсаараа уншина, эсвэл RP-ийн сайт/аппыг eID апптай **ижил
@@ -1478,6 +1531,7 @@ npm test              # build + node --test (pades golden — Go reference-тэ�
 npm run golden:check  # test/fixtures/pades/golden + src/pades/assets ↔ бэхэлсэн Go commit
 npm run size:pades    # /pades хөтчийн bundle gzip ≤ 300 KB
 npm run test:convert-e2e   # /convert жинхэнэ LibreOffice Chromium-д (BROWSER=webkit — WebKit)
+npm run test:repair-e2e    # /repair жинхэнэ qpdf WASM-тай; урьдчилан npm run build:qpdf-wasm (Docker)
 ```
 
 `/pades`-ийн conformance fixture (golden: оролт, тестийн PKI-ийн гэрчилгээ, TSA/OCSP/CRL-ийн тогтмол хариу, хүлээгдэх

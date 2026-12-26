@@ -17,7 +17,7 @@ RP-API v3，兼容 Smart-ID。完整文档：<https://developer.eidmongolia.mn/>
 npm install @gerege-systems/eid-mongolia-sdk
 ```
 
-Node.js ≥ 18（全局 `fetch`、`node:crypto`）——所有入口（`.`、`/browser`、`/button`、`/pades`；`/convert` 仅限浏览器，§3e），CI 中在 Node 18 / 20 / 22 上测试。
+Node.js ≥ 18（全局 `fetch`、`node:crypto`）——所有入口（`.`、`/browser`、`/button`、`/pades`；`/convert`、`/repair` 仅限浏览器，§3e、§3j），CI 中在 Node 18 / 20 / 22 上测试。
 `/pades` 同样可在现代浏览器（Web Crypto）中运行。
 
 ## 1. 注册 RP
@@ -1304,6 +1304,55 @@ try {
 - `certificateLevel`（`getCertificate`、`seal` 的响应）取自证书本身：有 QcSSCD 则为 `QSCD`，否则为
   `QUALIFIED`。
 
+## 3j. 在浏览器内修复结构损坏的 PDF——`@gerege-systems/eid-mongolia-sdk/repair`
+
+有些 PDF 能打开，但文件结构已损坏：xref 偏移错误、trailer 的 `/Size` 错误、`%PDF` 之前有多余字节。`/pades` 会以 `PDF_INVALID`
+拒绝这类文件（保持不变）。`repairPdf` 使用 [qpdf](https://github.com/qpdf/qpdf) 12.4.4 的 WebAssembly 构建生成一份干净的副本——**文件不会发往服务器**。
+
+> **签名是在修复后的副本上进行的，而不是原始文件。** qpdf 会重写文件，因此字节和 hash 与原始文件不同。请告知公民文件已损坏、
+> 将对修复后的副本签名，展示该副本（完全相同的字节）并征得同意。SDK 绝不会自行修复；`warnings` 中始终包含 `REPAIRED_COPY`。
+> SDK 不检查页面外观是否一致。
+
+```bash
+npx eid-mongolia-repair-assets public/eid-repair      # 在构建时执行；不要提交到 git
+```
+
+```ts
+import { repairPdf, RepairError } from "@gerege-systems/eid-mongolia-sdk/repair";
+import { PadesError, suggestPlacement } from "@gerege-systems/eid-mongolia-sdk/pades";
+
+try {
+  await suggestPlacement(pdf, rect);
+} catch (e) {
+  if (!(e instanceof PadesError) || e.code !== "PDF_INVALID") throw e;
+  const r = await repairPdf(pdf, { assetsBase: "/eid-repair/", signal: controller.signal });
+  await confirmRepairedCopy(r.pdf, r.warnings);       // 公民查看副本并同意
+  pdf = r.pdf;                                        // 此后只使用副本：prepare、预览、保存
+}
+```
+
+`repairPdf(file, { assetsBase, signal?, timeoutMs? })` → `{ pdf, pages, warnings }`。每个文件使用新的 Web Worker，在完成、取消
+（`AbortError`）或超过 `timeoutMs`（默认 30 秒，不含 asset 下载时间）时终止。输入和输出各 ≤ 10 223 616 字节（§3d `prepare`），WASM 内存
+≤ 256 MiB。SDK 会对输出执行与 `/pades` 相同的结构检查，并要求页数 > 0。页面内容 stream 原样复制。
+
+**已签名和已加密的文件不会被修复**——重写会破坏之前的签名。原始文件（解压其 object stream）、qpdf 读取的对象以及输出都会被检查：
+签名字典、`/ByteRange`、`/Perms`、有值的签名字段 → `SIGNED`；`/Encrypt` → `ENCRYPTED`；无法解压的 object stream、损坏的签名字段、
+`/SigFlags` 的 AppendOnly 位 → `SIGNATURE_UNDECIDED`。空的签名字段不构成障碍，并保留在副本中。局限：签名痕迹完全丢失（被截断）的文件
+无法识别；反之，若这些名称出现在文本或附件中，可能会被不必要地拒绝。
+
+`RepairError.code`：`UNSUPPORTED_ENVIRONMENT`、`INPUT_TOO_LARGE`（为空或过大）、`OUTPUT_TOO_LARGE`、`ASSETS_UNAVAILABLE`（`retryable`；
+被 CSP 阻止时也是）、`SIGNED`、`ENCRYPTED`、`SIGNATURE_UNDECIDED`、`TIMEOUT`、`REPAIR_FAILED`（被截断、不是 PDF）。
+`warnings[].code`：`REPAIRED_COPY`（始终）、`DAMAGE_REPAIRED`（`count`、`details`——qpdf 的消息；可能包含文档片段，请勿写入日志）、`PDF_NEAR_LIMIT`。
+
+**在您的主机上。** asset 必须与页面**同源**；不需要 COOP/COEP。`manifest.json`——`Cache-Control: no-cache`；
+`qpdf-<版本>-<hash>/*`——`public, max-age=31536000, immutable`；旁边已备好 `.br` / `.gz`。worker 的 `*.js` 使用 CSP：
+`default-src 'none'; script-src 'self' 'wasm-unsafe-eval'`。页面只需 `worker-src 'self'; connect-src 'self'`
+（`'wasm-unsafe-eval'` 仅用于 worker）。浏览器：Chrome 95+、Firefox 100+、Safari 15.4+。请将 `NOTICE.txt`、`LICENSES.txt` 与 asset
+一同提供（qpdf 采用 Apache-2.0）。
+
+**WASM 的来源。** `scripts/qpdf-wasm/`：qpdf、zlib、libjpeg-turbo 的官方归档（sha256）和 emscripten 镜像（digest）均已固定；
+CI 和 Release 工作流构建后与 `SHA256SUMS` 比对。
+
 ## 4. QR 与同设备——device link v3
 
 公民用手机扫描另一台设备屏幕上的 **QR**，或者，如果在与 eID 应用**同一部手机**上打开了 RP 的网站/应用，则通过按钮
@@ -1469,6 +1518,7 @@ npm test              # build + node --test (pades golden——与 Go reference 
 npm run golden:check  # test/fixtures/pades/golden + src/pades/assets ↔ 固定的 Go commit
 npm run size:pades    # /pades 浏览器 bundle 的 gzip ≤ 300 KB
 npm run test:convert-e2e   # /convert 在 Chromium 中使用真实的 LibreOffice（BROWSER=webkit——WebKit）
+npm run test:repair-e2e    # /repair 使用真实的 qpdf WASM；先执行 npm run build:qpdf-wasm（Docker）
 ```
 
 `/pades` 的 conformance fixture（golden：输入、测试 PKI 的证书、TSA/OCSP/CRL 的固定响应、预期的
