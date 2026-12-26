@@ -240,6 +240,7 @@ function realWorker(input: Uint8Array, output: Uint8Array, scan?: string): Promi
     const at = 8 + input.length;
     const heap = new Uint8Array(at + output.length);
     const self: Record<string, unknown> = {
+      TextEncoder, TextDecoder, // worker-т байдаг, vm-д байхгүй
       postMessage: (message: Message) => resolve({ message, qpdfCalls }),
       createEidRepair: () => Promise.resolve({
         HEAPU8: heap,
