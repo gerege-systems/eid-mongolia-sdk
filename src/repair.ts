@@ -65,7 +65,10 @@ export class RepairError extends Error {
 export type RepairWarning =
   /** ҮРГЭЛЖ байна: `pdf` нь эх файл биш, дахин бичсэн хуулбар — гарын үсэг энэ хуулбарын байт дээр зурагдана. */
   | { code: "REPAIRED_COPY"; message: string }
-  /** qpdf-ийн мэдээлсэн гэмтэл: `count` — нийт, `details` — эхний 20 (англи; баримтын хэсэг агуулж болно — логлохгүй). */
+  /**
+   * qpdf-ийн мэдээлсэн гэмтэл: `count` — нийт, `details` — эхний 20 (англи; баримтын хэсэг агуулж болно — логлохгүй).
+   * `%PDF`-ийн өмнөх илүү байтыг qpdf мэдээлдэггүй: энэ анхааруулга байхгүй нь файл эвдрээгүй гэсэн үг биш.
+   */
   | { code: "DAMAGE_REPAIRED"; count: number; details: string[]; message: string }
   /** Хуулбар гарын үсгийн хязгаарт (`/pades` `prepare`) ойрхон. */
   | { code: "PDF_NEAR_LIMIT"; bytes: number; limit: number; message: string };

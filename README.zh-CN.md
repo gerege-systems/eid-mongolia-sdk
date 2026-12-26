@@ -1342,7 +1342,7 @@ try {
 
 `RepairError.code`：`UNSUPPORTED_ENVIRONMENT`、`INPUT_TOO_LARGE`（为空或过大）、`OUTPUT_TOO_LARGE`、`ASSETS_UNAVAILABLE`（`retryable`；
 被 CSP 阻止时也是）、`SIGNED`、`ENCRYPTED`、`SIGNATURE_UNDECIDED`、`TIMEOUT`、`REPAIR_FAILED`（被截断、不是 PDF）。
-`warnings[].code`：`REPAIRED_COPY`（始终）、`DAMAGE_REPAIRED`（`count`、`details`——qpdf 的消息；可能包含文档片段，请勿写入日志）、`PDF_NEAR_LIMIT`。
+`warnings[].code`：`REPAIRED_COPY`（始终）、`DAMAGE_REPAIRED`（`count`、`details`——qpdf 的消息；可能包含文档片段，请勿写入日志；若唯一的损坏是 `%PDF` 之前的多余字节，qpdf 不会报告，此时没有该警告）、`PDF_NEAR_LIMIT`。
 
 **在您的主机上。** asset 必须与页面**同源**；不需要 COOP/COEP。`manifest.json`——`Cache-Control: no-cache`；
 `qpdf-<版本>-<hash>/*`——`public, max-age=31536000, immutable`；旁边已备好 `.br` / `.gz`。worker 的 `*.js` 使用 CSP：

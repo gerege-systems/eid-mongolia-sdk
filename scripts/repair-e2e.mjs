@@ -150,7 +150,10 @@ try {
       const pdf = new Uint8Array(Buffer.from(r.pdf, "base64"));
       const text = fx.latin1(pdf);
       check(r.pages === 2 && text.includes(fx.content(1)) && text.includes(fx.content(2)), `${name}: 2 хуудас, агуулгын байт хэвээр`);
-      check(r.warnings[0].code === "REPAIRED_COPY" && (intact || r.warnings.some((w) => w.code === "DAMAGE_REPAIRED" && w.count > 0 && w.details.length > 0)), `${name}: warnings`);
+      // Толгойн өмнөх илүү байтыг qpdf анхааруулгагүй алгасдаг — тэнд зөвхөн REPAIRED_COPY.
+      const silent = intact || name === "толгойн өмнөх илүү байт";
+      const damage = r.warnings.find((w) => w.code === "DAMAGE_REPAIRED");
+      check(r.warnings[0].code === "REPAIRED_COPY" && (silent ? !damage : damage?.count > 0 && damage.details.length > 0), `${name}: warnings ${JSON.stringify(r.warnings.map((w) => w.code))}`);
       check((await placement(pdf)) === "ok", `${name}: засварын дараа suggestPlacement ok`);
       const prep = await pades.prepare(pdf, { signerCert: pem("citizen"), chain: ["04", "03", "02"].map(pem), verifyPage: true, fileName: "Гэрээ.pdf", lang: "mn" }).then(() => "ok", (e) => `${e.code}: ${e.message}`);
       check(prep === "ok", `${name}: pades.prepare ${prep}`);

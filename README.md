@@ -1355,7 +1355,7 @@ try {
 `RepairError.code`: `UNSUPPORTED_ENVIRONMENT`, `INPUT_TOO_LARGE` (хоосон эсвэл хэт том), `OUTPUT_TOO_LARGE`, `ASSETS_UNAVAILABLE`
 (`retryable`; CSP-ээр хаагдсан ч), `SIGNED`, `ENCRYPTED`, `SIGNATURE_UNDECIDED`, `TIMEOUT`, `REPAIR_FAILED` (тасарсан, PDF биш).
 `warnings[].code`: `REPAIRED_COPY` (үргэлж), `DAMAGE_REPAIRED` (`count`, `details` — qpdf-ийн мессеж; баримтын хэсэг агуулж болох
-тул логлохгүй), `PDF_NEAR_LIMIT`.
+тул логлохгүй; `%PDF`-ийн өмнөх илүү байтыг qpdf мэдээлдэггүй тул тэр үед байхгүй), `PDF_NEAR_LIMIT`.
 
 **Хост дээр.** Asset-ууд хуудастай **нэг origin** дээр; COOP/COEP хэрэггүй. `manifest.json` — `Cache-Control: no-cache`,
 `qpdf-<хувилбар>-<hash>/*` — `public, max-age=31536000, immutable`; `.br` / `.gz` хажууд нь бэлэн. `*.js`-д worker-ийн CSP:

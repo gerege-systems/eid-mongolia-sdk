@@ -1361,7 +1361,7 @@ an unnecessary refusal.
 `RepairError.code`: `UNSUPPORTED_ENVIRONMENT`, `INPUT_TOO_LARGE` (empty or too large), `OUTPUT_TOO_LARGE`, `ASSETS_UNAVAILABLE`
 (`retryable`; also when blocked by CSP), `SIGNED`, `ENCRYPTED`, `SIGNATURE_UNDECIDED`, `TIMEOUT`, `REPAIR_FAILED` (cut off, not a PDF).
 `warnings[].code`: `REPAIRED_COPY` (always), `DAMAGE_REPAIRED` (`count`, `details` — qpdf's messages; do not log them, they may contain
-parts of the document), `PDF_NEAR_LIMIT`.
+parts of the document; absent when the only damage was extra bytes before `%PDF`, which qpdf does not report), `PDF_NEAR_LIMIT`.
 
 **On your host.** Serve the assets from the **same origin** as the page; COOP/COEP are not needed. `manifest.json` —
 `Cache-Control: no-cache`; `qpdf-<version>-<hash>/*` — `public, max-age=31536000, immutable`; `.br` / `.gz` copies are beside each file.
