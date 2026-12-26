@@ -652,36 +652,39 @@ namespace
     missing(QPDF& pdf, std::string_view file)
     {
         Source source(pdf, file);
-        std::vector<std::pair<QPDFObjGen, std::string>> todo; // object, the one that refers to it
+        std::vector<QPDFObjGen> todo;
         QPDFObjGen::set seen;
-        auto follow = [&](std::string_view text, QPDFObjectHandle oh, std::string const& name) {
+        auto follow = [&](std::string_view text, QPDFObjectHandle oh, std::string const& name) -> std::string {
             std::vector<QPDFObjGen> found;
-            if (!references(text, found) || found.size() != references(oh, 0)) {
-                return false;
-            }
+            bool const ended = references(text, found);
             for (auto const& og: found) {
                 if (seen.add(og)) {
-                    todo.emplace_back(og, name);
+                    if (source.find(og).empty()) {
+                        return "missing: object " + og.unparse(' ') + ", needed by " + name;
+                    }
+                    todo.emplace_back(og);
                 }
             }
-            return true;
+            return ended && found.size() == references(oh, 0) ? "" : "missing: " + name + " was not read completely";
         };
         auto trailer = pdf.getTrailer();
         auto const start = source.at(trailer.getParsedOffset());
-        if (start.substr(0, 2) != "<<" || !follow(start, trailer, "the trailer")) {
+        if (start.substr(0, 2) != "<<") {
             return "missing: the trailer was not read completely";
         }
-        while (!todo.empty()) {
-            auto const [og, from] = todo.back();
+        auto lost = follow(start, trailer, "the trailer");
+        while (lost.empty() && !todo.empty()) {
+            auto const og = todo.back();
             todo.pop_back();
             auto const name = "object " + og.unparse(' ');
             auto const text = source.find(og);
-            if (text.empty()) {
-                return "missing: " + name + ", needed by " + from;
-            }
             auto oh = pdf.getObject(og);
-            if ((oh.isNull() && text.substr(0, 4) != "null") || !follow(text, oh, name)) {
+            if (oh.isNull() && text.substr(0, 4) != "null") {
                 return "missing: " + name + " was not read completely";
+            }
+            lost = follow(text, oh, name);
+            if (!lost.empty()) {
+                break;
             }
             if (oh.isStream()) {
                 if (oh.getDict().getKey("/Subtype").isNameAndEquals("/Form") && !decodes(oh)) {
@@ -697,7 +700,7 @@ namespace
                 }
             }
         }
-        return "";
+        return lost;
     }
 
     Status
