@@ -163,6 +163,8 @@ interface Frame {
   dict: boolean;
   expectKey: boolean;
   key: string;
+  /** Массивын дууссан элементийн тоо. */
+  n: number;
 }
 
 interface ObjStmInfo {
@@ -174,11 +176,17 @@ interface ObjStmInfo {
   /**
    * /DecodeParms-ийн predictor-ийн мөр (Go objStmInfo): уншигч /Predictor 12 үед 1+Columns байтын буфер хуваарилна.
    * parmsRef — /DecodeParms-ийн дотор ямар ч лавлагаа (xref stream-д хориотой); parmsLibRef — уншигчийн resolve хийдэг
-   * лавлагаа (/DecodeParms массивын элемент, параметрийн /Predictor /Columns); columnsBad — параметрийн /Columns шууд
+   * лавлагаа (параметрийн /Predictor /Columns); parmsElemRefs — лавлагаа болсон /DecodeParms массивын элементүүдийн индекс:
+   * зөвхөн /Filter массивын ижил индекст зургийн кодек (IMAGE_FILTERS) шууд нэрээр байвал зөвшөөрнө; columnsBad — параметрийн /Columns шууд
    * бүхэл биш эсвэл < 1; columnsMax — хамгийн их бүхэл /Columns.
    */
   parmsRef: boolean;
   parmsLibRef: boolean;
+  parmsElemRefs: number[];
+  /** /Filter массивын нэрс (давхар түлхүүрийн сүүлийнх). */
+  filterNames: string[];
+  /** /Filter, /DecodeParms-ийн элементийн индекс найдваргүй (fail-closed). */
+  pairOdd: boolean;
   columnsBad: boolean;
   columnsMax: number;
   /** /First (Go int64; offset-тэй нэмэхэд wrap — bigint). */
@@ -196,6 +204,16 @@ interface ObjStmInfo {
   /** Шууд бүхэл /Length (-1 — байхгүй). */
   length: number;
 }
+
+/**
+ * Уншигч (reader.ts applyFilter, Go applyFilter) огт задалдаггүй зургийн кодек: параметрийг нь уншихаас өмнө «unknown
+ * filter» гэж зогсдог тул /Predictor /Columns-ийн буфер хуваарилагдахгүй.
+ */
+const IMAGE_FILTERS: ReadonlySet<string> = new Set(["DCTDecode", "JBIG2Decode", "CCITTFaxDecode", "JPXDecode"]);
+
+/** Лавлагаа элемент бүр зургийн кодекийнх (сканнер: /Filter [/FlateDecode /DCTDecode] /DecodeParms [null 7 0 R]). */
+const parmsElemsOK = (info: ObjStmInfo): boolean =>
+  info.parmsElemRefs.every((i) => !info.pairOdd && i < info.filterNames.length && IMAGE_FILTERS.has(info.filterNames[i]!));
 
 class Scan {
   /** Дээд түвшний /Size > MAX_XREF_SIZE. */
@@ -234,6 +252,9 @@ class Scan {
       indirect: false,
       parmsRef: false,
       parmsLibRef: false,
+      parmsElemRefs: [],
+      filterNames: [],
+      pairOdd: false,
       columnsBad: false,
       columnsMax: 0,
       first: 0n,
@@ -261,13 +282,14 @@ class Scan {
             if (trailer) this.sections++;
             // Ямар ч stream-ийн (ба толийн) /DecodeParms: /Columns шууд бүхэл 1…2^20, уншигчийн resolve хийдэг лавлагаагүй
             // (Go: уншигч /Type-ийг шалгахаас өмнө stream-ийг нээж болно).
-            if (info.parmsLibRef || info.columnsBad || info.columnsMax > MAX_STREAM_COLUMNS) throw new StructureError();
+            if (info.parmsLibRef || !parmsElemsOK(info) || info.columnsBad || info.columnsMax > MAX_STREAM_COLUMNS) throw new StructureError();
             if (allowStream && !trailer && info.typ === "XRef") this.xrefStm(info);
             if (allowStream && (info.typ === "ObjStm" || info.typ === "XRef" || info.indirect)) this.objStm(l, info);
             return;
           }
           const p = stack[stack.length - 1]!;
           p.expectKey = p.dict;
+          p.n++;
           continue;
         }
         if (tok === Tok.Name) {
@@ -292,7 +314,9 @@ class Scan {
             // reader: давхар түлхүүрийн сүүлийнх (Map.set); массивын нэрсийг noteScalar тоолно
             info.filter = "";
             info.filters = 0;
+            info.filterNames = [];
           }
+          if (stack.length === 2 && stack[0]!.dict && stack[0]!.key === "Filter") info.pairOdd = true;
           if (stack.length === 1 && stack[0]!.dict && stack[0]!.key === "W") {
             info.w = [];
             info.wSet = true;
@@ -305,7 +329,7 @@ class Scan {
           }
           if (stack.length === 2 && stack[0]!.dict && stack[0]!.key === "W") info.wBad = true; // массив доторх массив/толь
           if (stack.length === 2 && stack[0]!.dict && stack[0]!.key === "Index") info.indexBad = true;
-          stack.push({ dict: tok === Tok.Dict, expectKey: tok === Tok.Dict, key: "" });
+          stack.push({ dict: tok === Tok.Dict, expectKey: tok === Tok.Dict, key: "", n: 0 });
           continue;
         case Tok.ArrEnd:
           if (top < 0 || stack[top]!.dict) return;
@@ -323,11 +347,15 @@ class Scan {
                 if (n >= 2 && stack[0]!.dict && stack[0]!.key === "DecodeParms") {
                   info.parmsRef = true;
                   const top1 = stack[n - 1]!;
-                  if ((n === 2 && !stack[1]!.dict) || (top1.dict && (top1.key === "Predictor" || top1.key === "Columns"))) info.parmsLibRef = true;
+                  if (n === 2 && !stack[1]!.dict) info.parmsElemRefs.push(stack[1]!.n);
+                  else if (top1.dict && (top1.key === "Predictor" || top1.key === "Columns")) info.parmsLibRef = true;
                 }
                 // /Filter [6 0 R] — reader index()-ээр resolve хийж задална (DecodeParms-ийн гүн дэх лавлагаа, жишээ нь
                 // /JBIG2Globals, хууль ёсны тул зөвхөн Filter).
-                if (stack.length === 2 && stack[0]!.dict && stack[0]!.key === "Filter") info.indirect = true;
+                if (stack.length === 2 && stack[0]!.dict && stack[0]!.key === "Filter") {
+                  info.indirect = true;
+                  info.pairOdd = true;
+                }
                 // /W, /Index-ийн лавлагаа (массив эсвэл элемент) — уншигч resolve хийхгүй, алдаа өгнө.
                 if ((stack.length === 1 || stack.length === 2) && stack[0]!.dict) {
                   if (stack[0]!.key === "W") {
@@ -340,6 +368,7 @@ class Scan {
                 }
                 done = true; // лавлагаа = нэг утга
               } else if (t3 === Tok.Word && l.val === "obj") {
+                if (stack.length > 0 && stack[0]!.dict && (stack[0]!.key === "Filter" || stack[0]!.key === "DecodeParms")) info.pairOdd = true;
                 continue; // давхар `N G obj` — дараагийн утга нь энэ объектын үргэлжлэл
               }
             }
@@ -359,6 +388,7 @@ class Scan {
       if (stack.length === 0) return;
       const f = stack[stack.length - 1]!;
       if (f.dict) f.expectKey = true;
+      else f.n++;
     }
   }
 
@@ -375,6 +405,7 @@ class Scan {
           if (tok === Tok.Name) info.typ = val;
           break;
         case "Filter":
+          info.filterNames = [];
           if (tok === Tok.Name) {
             info.filter = val;
             info.filters = 1;
@@ -415,6 +446,11 @@ class Scan {
     } else if (stack.length === 2 && stack[0]!.dict && stack[0]!.key === "Filter" && !stack[1]!.dict && tok === Tok.Name) {
       info.filter = val;
       info.filters++;
+      info.filterNames.push(val);
+    } else if (stack.length === 2 && stack[0]!.dict && stack[0]!.key === "Filter") {
+      info.pairOdd = true;
+    } else if (stack.length === 2 && stack[0]!.dict && stack[0]!.key === "DecodeParms" && !stack[1]!.dict && !(tok === Tok.Word && val === "null")) {
+      info.pairOdd = true;
     } else if (stack.length === 2 && stack[0]!.dict && !stack[1]!.dict && (stack[0]!.key === "W" || stack[0]!.key === "Index")) {
       const ok = tok === Tok.Word && isInt(val);
       if (stack[0]!.key === "W") {
@@ -482,6 +518,8 @@ class Scan {
       this.xrefData(b.subarray(p), info);
       return;
     }
+    // ObjStm зургийн кодектой байдаггүй; reader лавлагааг кодекийн нэрээс өмнө resolve хийнэ (мөчлөг) — fail-closed.
+    if (info.parmsElemRefs.length > 0) throw new StructureError();
     if (info.filters === 0) {
       // шахаагүй ObjStm — өгөгдөл нь файлын үлдсэн хэсэг; ажлын тооцоонд шууд /Length (байвал)
       const data = b.subarray(p);
