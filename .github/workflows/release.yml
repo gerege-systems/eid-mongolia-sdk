@@ -17,6 +17,8 @@ jobs:
           node-version: 22
           registry-url: 'https://registry.npmjs.org'
       - run: npm ci
+      # /repair-ийн WASM-ийг эх кодоос (кэшгүй); prepublishOnly sha256-г дахин шалгана.
+      - run: npm run build:qpdf-wasm
       - run: npm run lint
       - run: npm test
       - name: Tag must match package.json version

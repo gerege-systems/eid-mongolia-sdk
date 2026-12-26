@@ -94,6 +94,54 @@ jobs:
           BROWSER: ${{ matrix.browser }}
           # brotli 11 soffice.wasm-д ~4+ мин; .br-ийн зөв эсэхэд чанар нөлөөлөхгүй.
           EID_CONVERT_BROTLI_QUALITY: 9
+  qpdf-wasm:
+    # /repair-ийн WASM: албан ёсны эх кодоос, digest-ээр бэхэлсэн emscripten image-д; гаралт scripts/qpdf-wasm/SHA256SUMS-тэй
+    # байт-ижил байх ёстой. Кэшийн түлхүүр — жорын бүх файл; кэшээс авсан ч sha256-г дахин шалгана.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: bin/repair
+          key: qpdf-wasm-${{ hashFiles('scripts/qpdf-wasm/**') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: bash scripts/qpdf-wasm/build.sh
+      - run: npm run prepublishOnly
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qpdf-wasm
+          path: bin/repair
+          retention-days: 3
+  repair-e2e:
+    # /repair: жинхэнэ qpdf WASM хөтөчид (хатуу CSP, COOP/COEP-гүй) → /pades suggestPlacement, prepare; татгалзах тохиолдлууд.
+    needs: [test, qpdf-wasm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: qpdf-wasm
+          path: bin/repair
+      - run: npx playwright install --with-deps ${{ matrix.browser == 'chromium' && '--only-shell chromium' || 'webkit' }}
+      - run: node scripts/repair-e2e.mjs
+        env:
+          BROWSER: ${{ matrix.browser }}
   button-e2e:
     # <eid-login-button>: backdrop-filter-тай header дотор ч цонх top layer-д, viewport-ийн төвд (жинхэнэ хөтөч).
     needs: test

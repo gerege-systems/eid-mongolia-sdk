@@ -1,0 +1,7 @@
+# sha256  file  url — the archives upstream publishes; the hashes are upstream's published ones:
+#   qpdf          — qpdf-12.4.4.sha256 of the v12.4.4 GitHub release
+#   zlib          — https://zlib.net/ (SHA-256 beside the download)
+#   libjpeg-turbo — the asset digest GitHub publishes for release 3.2.2
+a01a144904e591f075ffb9e9e559efb52996279badd88ac46d662d3bbc5e36ef  qpdf-12.4.4.tar.gz  https://github.com/qpdf/qpdf/releases/download/v12.4.4/qpdf-12.4.4.tar.gz
+02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584  zlib-1.4.tar.gz  https://zlib.net/fossils/zlib-1.4.tar.gz
+6d47c2b56790451c118a7a5d6a905c7a0f0ca51ba7adeaf5321f576d95ed385a  libjpeg-turbo-3.2.2.tar.gz  https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.2/libjpeg-turbo-3.2.2.tar.gz
