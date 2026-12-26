@@ -38,6 +38,8 @@ const placement = (pdf) => pades.suggestPlacement(pdf, RECT).then(() => "ok", (e
 
 const files = {
   ...Object.fromEntries(Object.entries(fx.damaged).map(([k, f]) => [k, f()])),
+  ...Object.fromEntries(Object.entries({ ...fx.lost, ...fx.ambiguous }).map(([k, f]) => [k, f()])),
+  noEndstream: fx.hostile("1 0 obj<</Type/ObjStm>>stream\n"),
   "object stream + буруу startxref": fx.makeObjStmPdf({ extra: ["<< /A 1 >>"], startxref: 7 }),
   "хоосон гарын үсгийн талбар": fx.emptyField(),
   "эвдрээгүй": fx.makePdf(),
@@ -150,6 +152,7 @@ try {
       const pdf = new Uint8Array(Buffer.from(r.pdf, "base64"));
       const text = fx.latin1(pdf);
       check(r.pages === 2 && text.includes(fx.content(1)) && text.includes(fx.content(2)), `${name}: 2 хуудас, агуулгын байт хэвээр`);
+      if (name.startsWith("олон хувилбар")) check(text.includes(fx.UPDATED), `${name}: сүүлийн хувилбарын агуулга`);
       // Толгойн өмнөх илүү байтыг qpdf анхааруулгагүй алгасдаг — тэнд зөвхөн REPAIRED_COPY.
       const silent = intact || name === "толгойн өмнөх илүү байт";
       const damage = r.warnings.find((w) => w.code === "DAMAGE_REPAIRED");
@@ -161,7 +164,8 @@ try {
       check(again.pdf === r.pdf, `${name}: дахин ажиллуулахад байт-ижил`);
     }
 
-    for (const [name, want] of [["truncated", "REPAIR_FAILED"], ["not a pdf", "REPAIR_FAILED"], ["signed", "SIGNED"], ["hidden", "SIGNED"], ["encrypted", "ENCRYPTED"], ["appendOnly", "SIGNATURE_UNDECIDED"], ["oversize", "INPUT_TOO_LARGE"]]) {
+    for (const [name, want] of [["truncated", "REPAIR_FAILED"], ["not a pdf", "REPAIR_FAILED"], ["signed", "SIGNED"], ["hidden", "SIGNED"], ["encrypted", "ENCRYPTED"], ["appendOnly", "SIGNATURE_UNDECIDED"], ["oversize", "INPUT_TOO_LARGE"], ["noEndstream", "SIGNATURE_UNDECIDED"],
+      ...Object.keys(fx.lost).map((k) => [k, "CONTENT_LOST"]), ...Object.keys(fx.ambiguous).map((k) => [k, "REVISION_UNDECIDED"])]) {
       const r = await run(name);
       check(!r.ok && r.code === want && r.live === 0, `${name}: ${r.ok ? "ЗАССАН" : `${r.code} (${r.message})`}`);
     }

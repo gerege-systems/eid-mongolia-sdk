@@ -15,6 +15,8 @@ export type SignatureFinding =
 
 /** Бүх object stream-ийн задалсан нийт хэмжээний хязгаар; хэтэрвэл SIGNATURE_UNDECIDED. */
 const MAX_INFLATE = 64 << 20;
+/** Нэр ба утгынх нь хоорондох зай, тайлбарын дээд урт; хэтэрвэл SIGNATURE_UNDECIDED (нэр бүрээс EOF хүртэл гүйхгүй). */
+const MAX_GAP = 256;
 /** Хайдаг нэрс богино; үүнээс урт нэр таарахгүй. */
 const MAX_NAME = 32;
 
@@ -42,19 +44,13 @@ function readName(b: Uint8Array, at: number): { name: string; end: number } {
   return { name, end: i };
 }
 
-/** Зай ба тайлбарыг алгасна. */
-function skip(b: Uint8Array, i: number): number {
+/** Зай ба тайлбарыг алгасна (`end` хүртэл). */
+function skip(b: Uint8Array, i: number, end = b.length): number {
   for (;;) {
-    while (i < b.length && isSpace(b[i]!)) i++;
-    if (b[i] !== 0x25) return i;
-    while (i < b.length && b[i] !== 0x0a && b[i] !== 0x0d) i++;
+    while (i < end && isSpace(b[i]!)) i++;
+    if (i >= end || b[i] !== 0x25) return i;
+    while (i < end && b[i] !== 0x0a && b[i] !== 0x0d) i++;
   }
-}
-
-/** `at`-аас хойшхи утга нь нэр бол түүнийг, үгүй бол undefined. */
-function nameValue(b: Uint8Array, at: number): string | undefined {
-  const i = skip(b, at);
-  return b[i] === 0x2f ? readName(b, i).name : undefined;
 }
 
 const stronger = (a: SignatureFinding | null, b: SignatureFinding | null): SignatureFinding | null =>
@@ -63,26 +59,31 @@ const stronger = (a: SignatureFinding | null, b: SignatureFinding | null): Signa
 /** Гарын үсэг/шифрлэлтийн ул мөр (хамгийн хүчтэй нь), байхгүй бол null. */
 export function findSignature(pdf: Uint8Array): SignatureFinding | null {
   const text = fromLatin1(pdf);
-  const names = scanNames(pdf, text);
-  return names === null || names === "SIGNATURE_UNDECIDED" ? stronger(names, scanObjectStreams(pdf, text)) : names;
+  const objStms: number[] = [];
+  const names = scanNames(pdf, text, objStms);
+  return names === null || names === "SIGNATURE_UNDECIDED" ? stronger(names, scanObjectStreams(pdf, text, objStms)) : names;
 }
 
-/** Нэр бүрээр. Мөр, тайлбар, stream доторх нэр ч тооцогдоно — буруу татгалзаж болох ч алдахгүй. */
-function scanNames(b: Uint8Array, text: string): SignatureFinding | null {
+/** Нэр бүрээр. Мөр, тайлбар, stream доторх нэр ч тооцогдоно — буруу татгалзаж болох ч алдахгүй. `objStms` — /ObjStm-ийн байрлалууд. */
+function scanNames(b: Uint8Array, text: string, objStms?: number[]): SignatureFinding | null {
   let found: SignatureFinding | null = null;
   let checkedTo = 0;
   for (let i = b.indexOf(0x2f); i >= 0; i = b.indexOf(0x2f, i + 1)) {
     const { name, end } = readName(b, i);
     if (name === "Encrypt") return "ENCRYPTED";
     if (name === "ByteRange" || name === "Perms") return "SIGNED";
+    if (name === "ObjStm") objStms?.push(i);
+    if (name !== "Type" && name !== "SigFlags" && name !== "FT") continue;
+    const at = skip(b, end, Math.min(b.length, end + MAX_GAP));
+    if (at === end + MAX_GAP) return "SIGNATURE_UNDECIDED";
+    const value = b[at] === 0x2f ? readName(b, at).name : undefined;
     if (name === "Type") {
-      const type = nameValue(b, end);
-      if (type === "Sig" || type === "DocTimeStamp") return "SIGNED";
+      if (value === "Sig" || value === "DocTimeStamp") return "SIGNED";
     } else if (name === "SigFlags") {
       // Бит 2 (AppendOnly) — «дахин бичвэл гарын үсэг хүчингүй болж болно» гэж файл өөрөө хэлсэн; лавлагаа — мэдэхгүй.
-      const v = /^(\d+)(?![\d.])(\s+\d+\s+R)?/.exec(text.substr(skip(b, end), 64));
+      const v = /^(\d+)(?![\d.])(\s+\d+\s+R)?/.exec(text.substr(at, 64));
       if (!v || v[2] !== undefined || Number(v[1]) & 2) found = "SIGNATURE_UNDECIDED";
-    } else if (name === "FT" && nameValue(b, end) === "Sig") {
+    } else if (value === "Sig") {
       if (i < checkedTo) continue; // энэ объектыг аль хэдийн шалгасан
       const start = objectStart(text, i);
       checkedTo = objectEnd(text, i);
@@ -179,43 +180,94 @@ function signatureFields(b: Uint8Array, start: number, end: number): "value" | "
   return seen && stack.length === 0 ? "empty" : "unknown";
 }
 
-/** Object stream бүрийг задалж доторх нэрсийг шалгана. */
-function scanObjectStreams(b: Uint8Array, text: string): SignatureFinding | null {
-  let found: SignatureFinding | null = null;
+/**
+ * Object stream бүрийг задалж доторх нэрсийг шалгана. Объект бүрийн толийг токеноор уншина: мөр, тайлбар доторх `stream`, `>>`
+ * төөрөгдүүлэхгүй. Уншсан толинд хамаарахгүй `/ObjStm` нэр үлдвэл, эсвэл `endstream` алга бол шийдэгдээгүй. Байт бүр нэг л
+ * удаа уншигдана (муж давхцахгүй) — үндсэн thread-ийг гацаахгүй.
+ */
+function scanObjectStreams(b: Uint8Array, text: string, objStms: number[]): SignatureFinding | null {
+  /** `objStms`-ийн хэд нь шалгагдсан; дарааллаар таарах ёстой. */
+  let read = 0;
   let left = MAX_INFLATE;
-  let from = 0;
-  for (const m of text.matchAll(/stream/g)) {
+  let next = 0;
+  for (const m of text.matchAll(/obj/g)) {
     const at = m.index;
-    const head = from;
-    from = at + 6;
-    if (text.startsWith("end", at - 3)) continue;
-    const before = text.slice(head, at);
-    const dict = names(b, head + Math.max(0, before.lastIndexOf("obj")), at);
-    if (!dict.has("ObjStm") && !(dict.has("First") && dict.has("N"))) continue;
-    let s = at + 6;
+    if (at < next || !/\d\s*$/.test(text.slice(Math.max(0, at - 8), at))) continue;
+    const start = at + 3;
+    const dict = dictEnd(b, start);
+    next = dict.end;
+    if (!dict.ok) {
+      if (next >= b.length) return "SIGNATURE_UNDECIDED";
+      continue;
+    }
+    let s = skip(b, next);
+    if (!text.startsWith("stream", s)) continue;
+    const keys = names(b, start, next);
+    if (!keys.has("ObjStm") && !(keys.has("First") && keys.has("N"))) continue;
+    if (objStms[read]! < start) return "SIGNATURE_UNDECIDED";
+    while (objStms[read]! < next) read++;
+    s += 6;
     if (b[s] === 0x0d) s++;
     if (b[s] === 0x0a) s++;
     const e = text.indexOf("endstream", s);
-    let data = b.subarray(s, e < 0 ? b.length : e);
-    const filter = filterName(b, dict);
-    if (filter === undefined) {
-      found = "SIGNATURE_UNDECIDED";
-      continue;
-    }
+    const filter = filterName(b, keys);
+    if (e < 0 || filter === undefined) return "SIGNATURE_UNDECIDED";
+    next = e;
+    let data = b.subarray(s, e);
     if (filter !== "") {
       try {
         data = zlibInflateStrict(data, left);
       } catch {
-        found = "SIGNATURE_UNDECIDED";
-        continue;
+        return "SIGNATURE_UNDECIDED";
       }
       left -= data.length;
     }
     // Гишүүд `obj` түлхүүр үггүй дараалсан — бүхэлд нь нэг муж.
-    found = stronger(found, scanNames(data, fromLatin1(data)));
-    if (found !== null && found !== "SIGNATURE_UNDECIDED") return found;
+    const found = scanNames(data, fromLatin1(data));
+    if (found !== null) return found;
   }
-  return found;
+  return read === objStms.length ? null : "SIGNATURE_UNDECIDED";
+}
+
+/** `at`-аас эхлэх толийн төгсгөл; `ok: false` — толь биш эсвэл эвдэрсэн, `end` нь хүрсэн байрлал. */
+function dictEnd(b: Uint8Array, at: number): { ok: boolean; end: number } {
+  /** Нээлттэй толь (true) ба массив (false). */
+  const open: boolean[] = [];
+  let i = skip(b, at);
+  if (b[i] !== 0x3c || b[i + 1] !== 0x3c) return { ok: false, end: i };
+  while (i < b.length) {
+    const c = b[i]!;
+    const twice = b[i + 1] === c;
+    if (c === 0x28) {
+      let depth = 1;
+      for (i++; i < b.length && depth > 0; i++) {
+        if (b[i] === 0x5c) i++;
+        else if (b[i] === 0x28) depth++;
+        else if (b[i] === 0x29) depth--;
+      }
+      if (depth > 0) break;
+    } else if ((c === 0x3c && twice) || c === 0x5b) {
+      open.push(c === 0x3c);
+      i += c === 0x3c ? 2 : 1;
+    } else if ((c === 0x3e && twice) || c === 0x5d) {
+      if (open.pop() !== (c === 0x3e)) return { ok: false, end: i };
+      i += c === 0x3e ? 2 : 1;
+      if (open.length === 0) return { ok: true, end: i };
+    } else if (c === 0x3c) {
+      i = b.indexOf(0x3e, i) + 1;
+      if (i === 0) break;
+    } else if (c === 0x2f) {
+      i = readName(b, i).end;
+    } else if (isDelim(c)) {
+      return { ok: false, end: i };
+    } else {
+      const s = i;
+      while (i < b.length && !isDelim(b[i]!) && !isSpace(b[i]!)) i++;
+      if (i - s === 6 && /^(?:endobj|stream)$/.test(fromLatin1(b, s, i))) return { ok: false, end: s };
+    }
+    i = skip(b, i);
+  }
+  return { ok: false, end: b.length };
 }
 
 /** Мужийн нэрс → нэрийн төгсгөлийн байрлал (сүүлийнх). */

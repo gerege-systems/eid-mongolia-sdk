@@ -3,7 +3,7 @@
 // CSP (worker-ийн хариу): default-src 'none'; script-src 'self' 'wasm-unsafe-eval'.
 (function () {
   // scripts/qpdf-wasm/repair.cc-ийн Status.
-  var STATUS = ["OK", "REPAIR_FAILED", "ENCRYPTED", "SIGNED", "SIGNATURE_UNDECIDED", "OUTPUT_TOO_LARGE"];
+  var STATUS = ["OK", "REPAIR_FAILED", "ENCRYPTED", "SIGNED", "SIGNATURE_UNDECIDED", "OUTPUT_TOO_LARGE", "CONTENT_LOST", "REVISION_UNDECIDED"];
   var off = function () {};
   var text = function (e) { return String((e && e.message) || e); };
 

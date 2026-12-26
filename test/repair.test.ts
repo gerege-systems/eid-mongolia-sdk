@@ -60,6 +60,27 @@ test("findSignature: object stream дотор; задрахгүй бол SIGNATU
   }
 });
 
+test("findSignature: object stream-ийн толин дахь мөр төөрөгдүүлэхгүй; таараагүй /ObjStm → SIGNATURE_UNDECIDED", () => {
+  const extra = ["<< /FT /Sig /V 9 0 R >>"];
+  for (const dict of ["/X (stream)", "/X (>>\nstream\n)", "/X <</Y (\\) >> stream)>> % >> stream\n", "/X (1 0 obj << /Type /ObjStm >>\nstream\nendstream)", "/X (1 0 obj <<)"]) {
+    assert.equal(repair.findSignature(fx.makeObjStmPdf({ extra, dict })), "SIGNED", dict);
+    assert.equal(repair.findSignature(fx.makeObjStmPdf({ extra: ["<< /A 1 >>"], dict })), null, dict);
+  }
+  assert.equal(repair.findSignature(fx.makeObjStmPdf({ extra, dict: "/X ]" })), "SIGNATURE_UNDECIDED");
+  assert.equal(find({ extra: ["<< /A /ObjStm >>"] }), "SIGNATURE_UNDECIDED");
+});
+
+test("findSignature: ~10 MB дайсагнасан файл хурдан дуусна (үндсэн thread)", () => {
+  for (const unit of ["<</Type/ObjStm>>stream\n", "1 0 obj<</Type/ObjStm>>stream\n", "1 0 obj<</Type/ObjStm/First 1/N 1", "1 0 obj<<(", "/Type%", "/First "]) {
+    const pdf = fx.hostile(unit);
+    const t = performance.now();
+    const f = repair.findSignature(pdf);
+    const ms = performance.now() - t;
+    assert.ok(unit === "/First " ? f === null : f === "SIGNATURE_UNDECIDED", `${unit}: ${f}`);
+    assert.ok(ms < 5000, `${unit}: ${ms} мс`);
+  }
+});
+
 test("findSignature: SigFlags AppendOnly / лавлагаа → SIGNATURE_UNDECIDED; /Encrypt → ENCRYPTED", () => {
   const form = (v: string) => find({ catalog: `/AcroForm << /Fields [] /SigFlags ${v} >>` });
   assert.equal(form("0"), null);
@@ -194,7 +215,7 @@ test("assets: manifest/wasm/worker-ийн алдаа → ASSETS_UNAVAILABLE (ret
 
 test("worker татгалзвал код нь дамжина; гаралтыг SDK өөрөө дахин шалгана", async () => {
   const o = { assetsBase: BASE };
-  for (const c of ["SIGNED", "ENCRYPTED", "SIGNATURE_UNDECIDED", "OUTPUT_TOO_LARGE", "REPAIR_FAILED"] as const) {
+  for (const c of ["SIGNED", "ENCRYPTED", "SIGNATURE_UNDECIDED", "OUTPUT_TOO_LARGE", "REPAIR_FAILED", "CONTENT_LOST", "REVISION_UNDECIDED"] as const) {
     reply = { type: "refused", code: c, message: "x" };
     await assert.rejects(repair.repairPdf(BAD, o), (e: unknown) => code(c)(e) && !(e as repair.RepairError).retryable);
     assert.equal(workers.at(-1)!.terminated, true);

@@ -1311,7 +1311,7 @@ try {
 
 > **签名是在修复后的副本上进行的，而不是原始文件。** qpdf 会重写文件，因此字节和 hash 与原始文件不同。请告知公民文件已损坏、
 > 将对修复后的副本签名，展示该副本（完全相同的字节）并征得同意。SDK 绝不会自行修复；`warnings` 中始终包含 `REPAIRED_COPY`。
-> SDK 不检查页面外观是否一致。
+> SDK 会拒绝丢失页面或无法确定修订版本的文件，但不会渲染页面：签名之前，您的应用**必须比较原始文件与副本渲染后的页面，或让公民审阅修复后的副本**。
 
 ```bash
 npx eid-mongolia-repair-assets public/eid-repair      # 在构建时执行；不要提交到 git
@@ -1335,13 +1335,20 @@ try {
 （`AbortError`）或超过 `timeoutMs`（默认 30 秒，不含 asset 下载时间）时终止。输入和输出各 ≤ 10 223 616 字节（§3d `prepare`），WASM 内存
 ≤ 256 MiB。SDK 会对输出执行与 `/pades` 相同的结构检查，并要求页数 > 0。页面内容 stream 原样复制。
 
+**只有能证明可见内容没有丢失或被替换时才会修复。** 以下情况会被拒绝：
+- `CONTENT_LOST`——页面缺失或损坏，或 `/Count` 不符；文件被截断；页面所需的对象（内容、字体、图像）不在文件中；内容 stream 无法解码或长度错误；
+  qpdf 12.4.4 给出了已知无害列表之外的任何警告。图像和字体 stream 按字节复制，不解码检查。
+- `REVISION_UNDECIDED`——需要重建 xref，但某个对象被定义两次（包括 object stream 中的对象）、存在多个修订版本（linearized 和 hybrid 文件也算），
+  或附有未压缩的 PDF；最后一个修订版本被截断时也是如此。xref 链完整的多修订版本文件（例如仅 `/Size` 错误）可以修复。
+
 **已签名和已加密的文件不会被修复**——重写会破坏之前的签名。原始文件（解压其 object stream）、qpdf 读取的对象以及输出都会被检查：
 签名字典、`/ByteRange`、`/Perms`、有值的签名字段 → `SIGNED`；`/Encrypt` → `ENCRYPTED`；无法解压的 object stream、损坏的签名字段、
 `/SigFlags` 的 AppendOnly 位 → `SIGNATURE_UNDECIDED`。空的签名字段不构成障碍，并保留在副本中。局限：签名痕迹完全丢失（被截断）的文件
 无法识别；反之，若这些名称出现在文本或附件中，可能会被不必要地拒绝。
 
 `RepairError.code`：`UNSUPPORTED_ENVIRONMENT`、`INPUT_TOO_LARGE`（为空或过大）、`OUTPUT_TOO_LARGE`、`ASSETS_UNAVAILABLE`（`retryable`；
-被 CSP 阻止时也是）、`SIGNED`、`ENCRYPTED`、`SIGNATURE_UNDECIDED`、`TIMEOUT`、`REPAIR_FAILED`（被截断、不是 PDF）。
+被 CSP 阻止时也是）、`SIGNED`、`ENCRYPTED`、`SIGNATURE_UNDECIDED`、`CONTENT_LOST`、`REVISION_UNDECIDED`、`TIMEOUT`、
+`REPAIR_FAILED`（不是 PDF、没有页面树）。
 `warnings[].code`：`REPAIRED_COPY`（始终）、`DAMAGE_REPAIRED`（`count`、`details`——qpdf 的消息；可能包含文档片段，请勿写入日志；若唯一的损坏是 `%PDF` 之前的多余字节，qpdf 不会报告，此时没有该警告）、`PDF_NEAR_LIMIT`。
 
 **在您的主机上。** asset 必须与页面**同源**；不需要 COOP/COEP。`manifest.json`——`Cache-Control: no-cache`；

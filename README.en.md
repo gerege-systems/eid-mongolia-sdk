@@ -1325,8 +1325,9 @@ Some PDFs open in viewers although their file structure is damaged: wrong xref o
 
 > **The signature is made on the REPAIRED COPY, not on the original file.** qpdf rewrites the file, so its bytes and hash differ
 > from the original. Tell the citizen that the file was damaged and that they will sign a repaired copy, show that copy (exactly
-> those bytes) and get their consent. The SDK never repairs on its own; `warnings` always contains `REPAIRED_COPY`. The SDK does not
-> check that the pages look the same.
+> those bytes) and get their consent. The SDK never repairs on its own; `warnings` always contains `REPAIRED_COPY`. The SDK refuses
+> files with lost pages or an undecidable revision, but it does not render pages: before signing, your app **MUST compare the rendered
+> pages of the original and the copy, or have the citizen review the repaired copy**.
 
 ```bash
 npx eid-mongolia-repair-assets public/eid-repair      # at build time; do not commit to git
@@ -1351,6 +1352,14 @@ finishes, is aborted (`AbortError`) or exceeds `timeoutMs` (default 30 s, not co
 ≤ 10 223 616 bytes (§3d `prepare`), WASM memory ≤ 256 MiB. The SDK runs the same structure check as `/pades` on the output and
 requires at least one page. Page content streams are copied unchanged.
 
+**A file is repaired only when nothing visible can have been lost or swapped.** Refused:
+- `CONTENT_LOST` — a page is missing or damaged, or `/Count` does not match; the file is cut off; an object that a page needs (contents,
+  font, image) is not in the file; a content stream does not decode or has a wrong length; qpdf 12.4.4 gave any warning that is not on the
+  list of known harmless ones. Image and font streams are copied byte for byte, not decoded.
+- `REVISION_UNDECIDED` — the xref has to be reconstructed, but an object is defined twice (object streams included), there is more than one
+  revision (also linearized and hybrid files), or a PDF is attached uncompressed; also when the last revision is cut off. A file with
+  several revisions and an intact xref chain (for example only a wrong `/Size`) is repaired.
+
 **Signed and encrypted files are not repaired** — a rewrite would destroy the earlier signature. The raw file (with its object streams
 decompressed), the objects qpdf read, and the output are all checked: a signature dictionary, `/ByteRange`, `/Perms` or a signature field
 with a value → `SIGNED`; `/Encrypt` → `ENCRYPTED`; an object stream that cannot be decompressed, a damaged signature field or the
@@ -1359,7 +1368,8 @@ that lost every trace of its signature (cut off) cannot be recognised; conversel
 an unnecessary refusal.
 
 `RepairError.code`: `UNSUPPORTED_ENVIRONMENT`, `INPUT_TOO_LARGE` (empty or too large), `OUTPUT_TOO_LARGE`, `ASSETS_UNAVAILABLE`
-(`retryable`; also when blocked by CSP), `SIGNED`, `ENCRYPTED`, `SIGNATURE_UNDECIDED`, `TIMEOUT`, `REPAIR_FAILED` (cut off, not a PDF).
+(`retryable`; also when blocked by CSP), `SIGNED`, `ENCRYPTED`, `SIGNATURE_UNDECIDED`, `CONTENT_LOST`,
+`REVISION_UNDECIDED`, `TIMEOUT`, `REPAIR_FAILED` (not a PDF, no page tree).
 `warnings[].code`: `REPAIRED_COPY` (always), `DAMAGE_REPAIRED` (`count`, `details` — qpdf's messages; do not log them, they may contain
 parts of the document; absent when the only damage was extra bytes before `%PDF`, which qpdf does not report), `PDF_NEAR_LIMIT`.
 
