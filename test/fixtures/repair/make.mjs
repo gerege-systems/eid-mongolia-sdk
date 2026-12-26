@@ -26,8 +26,10 @@ function objects({ pages = 2, catalog = "", extra = [], set = {} } = {}) {
 /** `objects`-ийн нэмэлт объектын эхний дугаар. */
 const firstExtra = (pages = 2) => 4 + 2 * pages;
 
-/** Энгийн xref table-тай PDF. `startxref` — байрлалын алдаа, `size` — trailer-ийн /Size. */
-export function makePdf({ trailer = "", startxref = 0, size, prefix = "", ...o } = {}) {
+const entry = (n) => `${String(n).padStart(10, "0")} 00000 n \n`;
+
+/** Энгийн xref table-тай PDF. `startxref` — байрлалын алдаа, `size` — trailer-ийн /Size, `far` — [дугаар, бие] хол дугаартай объект. */
+export function makePdf({ trailer = "", startxref = 0, size, prefix = "", far, ...o } = {}) {
   const objs = objects(o);
   let s = "%PDF-1.7\n%\xe2\xe3\xcf\xd3\n";
   const off = objs.map((body, i) => {
@@ -35,9 +37,12 @@ export function makePdf({ trailer = "", startxref = 0, size, prefix = "", ...o }
     s += `${i + 1} 0 obj\n${body}\nendobj\n`;
     return at;
   });
+  const last = far ? s.length : 0;
+  if (far) s += `${far[0]} 0 obj\n${far[1]}\nendobj\n`;
   const x = s.length;
-  s += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + off.map((n) => `${String(n).padStart(10, "0")} 00000 n \n`).join("");
-  s += `trailer\n<< /Size ${size ?? objs.length + 1} /Root 1 0 R ${trailer} >>\nstartxref\n${x + startxref}\n%%EOF\n`;
+  s += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + off.map(entry).join("");
+  if (far) s += `${far[0]} 1\n${entry(last)}`;
+  s += `trailer\n<< /Size ${size ?? (far ? far[0] : objs.length) + 1} /Root 1 0 R ${trailer} >>\nstartxref\n${x + startxref}\n%%EOF\n`;
   return bytes(prefix + s);
 }
 
@@ -116,33 +121,100 @@ const packedContent = (damage) => {
   return stream("/Filter /FlateDecode", latin1(z));
 };
 
-/** Хуудас, агуулга алдагдсан → CONTENT_LOST. */
+/** Linearized бүтэц: эхний хуудасны xref эхэнд, бусад нь төгсгөлд (/Prev) — нэг хувилбар ч хоёр trailer, хоёр startxref-тэй. */
+function linearized({ startxref = 0, size = 9 } = {}) {
+  const objs = objects();
+  const off = [];
+  let s = "", first = 0, main = 0;
+  const put = (n, body) => { off[n] = s.length; s += `${n} 0 obj\n${body}\nendobj\n`; };
+  // Хоёр удаа: эхнийх нь дараагийн объектуудын байрлалыг олно (өргөн нь тогтмол).
+  for (let pass = 0; pass < 2; pass++) {
+    s = "%PDF-1.7\n%\xe2\xe3\xcf\xd3\n";
+    put(8, "<< /Linearized 1 /L 0 /H [0 0] /O 4 /E 0 /N 2 /T 0 >>");
+    first = s.length;
+    s += `xref\n4 5\n${[4, 5, 6, 7, 8].map((n) => entry(off[n] ?? 0)).join("")}trailer\n<< /Size ${size} /Root 1 0 R /Prev ${String(main).padStart(10, "0")} >>\nstartxref\n0\n%%EOF\n`;
+    for (const n of [4, 5, 6, 7, 1, 2, 3]) put(n, objs[n - 1]);
+    main = s.length;
+    s += `xref\n0 4\n0000000000 65535 f \n${[1, 2, 3].map((n) => entry(off[n])).join("")}trailer\n<< /Size 4 >>\nstartxref\n${first + startxref}\n%%EOF\n`;
+  }
+  return bytes(s);
+}
+
+/** Hybrid: xref table + /XRefStm; 8-р объект нь object stream-д. `free` — table-д 8-ыг чөлөөт гэж бичсэн (стандартын хэлбэр). */
+function hybrid({ startxref = 0, size = 11, free = false } = {}) {
+  const objs = objects({ catalog: "/ViewerPreferences 8 0 R" });
+  const off = [];
+  let s = "%PDF-1.7\n%\xe2\xe3\xcf\xd3\n";
+  const put = (n, body) => { off[n] = s.length; s += `${n} 0 obj\n${body}\nendobj\n`; };
+  objs.forEach((b, i) => put(i + 1, b));
+  put(9, stream("/Type /ObjStm /N 1 /First 4", "8 0 << /HideToolbar true >>"));
+  put(10, stream("/Type /XRef /Size 11 /Index [8 1] /W [1 2 1]", "\x02\x00\x09\x00"));
+  const x = s.length;
+  const rows = [1, 2, 3, 4, 5, 6, 7].map((n) => entry(off[n])).join("");
+  s += `xref\n0 ${free ? 11 : 8}\n0000000000 65535 f \n${rows}${free ? "0000000000 65535 f \n" : "9 2\n"}${entry(off[9])}${entry(off[10])}`;
+  return bytes(s + `trailer\n<< /Size ${size} /Root 1 0 R /XRefStm ${off[10]} >>\nstartxref\n${x + startxref}\n%%EOF\n`);
+}
+
+/** Сканнерын PDF-ийн хэлбэр: /DecodeParms массивт шууд `null` — зөв PDF, гэмтэл биш. */
+export const directNull = (o) => makePdf({
+  extra: [
+    stream("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter [/FlateDecode /DCTDecode] /DecodeParms [null 9 0 R]", latin1(deflateSync(Buffer.from("jpeg")))),
+    "<< /ColorTransform 1 >>",
+  ],
+  set: { 4: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> /XObject << /X 8 0 R >> >> /Contents 5 0 R /Thumb null /Annots [<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Border [0 0 0 null] /Dest [6 0 R /XYZ null null null] >>] >>" },
+  ...o,
+});
+const edit = (pdf, from, to) => {
+  const s = latin1(pdf);
+  if (!s.includes(from)) throw new Error(`fixture: ${from}`);
+  return bytes(s.replace(from, to));
+};
+const withoutNumber = (s) => s.replace(/startxref\n\d+\n%%EOF\n$/, "startxref\n%%EOF\n");
+
+/** Хуудас, агуулга алдагдсан → CONTENT_LOST; `why` — qpdf.wasm-ийн шалтгаан (аль шалгалт барьсан). */
 export const lost = {
-  "хуудас алга": () => makePdf({ set: { 2: "<< /Type /Pages /Kids [4 0 R 6 0 R 20 0 R] /Count 3 >>" }, startxref: 7 }),
-  "хуудас алга (xref бүтэн)": () => makePdf({ set: { 2: "<< /Type /Pages /Kids [4 0 R 6 0 R 20 0 R] /Count 3 >>" }, size: 3 }),
-  "хуудасны оронд null": () => makePdf({ set: { 2: "<< /Type /Pages /Kids [4 0 R null 6 0 R] /Count 3 >>" }, startxref: 7 }),
-  "хуудас алга (хэт том дугаар)": () => makePdf({ set: { 2: "<< /Type /Pages /Kids [4 0 R 6 0 R 99999 0 R] /Count 3 >>" }, startxref: 7 }),
-  "/Count зөрсөн": () => makePdf({ set: { 2: "<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 3 >>" }, size: 3 }),
-  "хуудасны объект гэмтсэн": () => makePdf({ set: { 6: "<< /Type /Page ] ] ] ) >> >>" }, startxref: 7 }),
-  "хуудасны объект хоосон": () => makePdf({ set: { 6: "" }, startxref: 7 }),
-  "агуулгын объект алга": () => makePdf({ set: { 4: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents 20 0 R >>" }, size: 3 }),
-  "фонт алга": () => makePdf({ set: { 4: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 20 0 R >> >> /Contents 5 0 R >>" }, size: 3 }),
-  "агуулга задрахгүй": () => makePdf({ set: { 5: packedContent((z) => z.fill(0xff, 2, 12)) }, size: 3 }),
-  "агуулгын төгсгөл гэмтсэн": () => makePdf({ set: { 5: packedContent((z) => z.fill(0xff, z.length - 12)) }, size: 3 }),
-  "stream-ийн төгсгөл алга": () => makePdf({ set: { 5: `<< /Length 9999 >>\nstream\n${content(1)}` }, startxref: 7 }),
+  "хуудас алга": { why: /^qpdf: .*non-dictionary object/, make: () => makePdf({ set: { 2: "<< /Type /Pages /Kids [4 0 R 6 0 R 20 0 R] /Count 3 >>" }, startxref: 7 }) },
+  "хуудас алга (xref бүтэн)": { why: /^page tree: /, make: () => makePdf({ set: { 2: "<< /Type /Pages /Kids [4 0 R 6 0 R 20 0 R] /Count 3 >>" }, size: 3 }) },
+  "хуудасны оронд null": { why: /^page tree: /, make: () => makePdf({ set: { 2: "<< /Type /Pages /Kids [4 0 R null 6 0 R] /Count 3 >>" }, startxref: 7 }) },
+  "хуудас алга (хэт том дугаар)": { why: /^page tree: /, make: () => makePdf({ set: { 2: "<< /Type /Pages /Kids [4 0 R 6 0 R 99999 0 R] /Count 3 >>" }, startxref: 7 }) },
+  "/Count зөрсөн": { why: /^page tree: /, make: () => makePdf({ set: { 2: "<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 3 >>" }, size: 3 }) },
+  "хуудасны объект гэмтсэн": { why: /^qpdf: .*object 6 0.*array close token/, make: () => makePdf({ set: { 6: "<< /Type /Page ] ] ] ) >> >>" }, startxref: 7 }) },
+  "хуудасны объект хоосон": { why: /^qpdf: .*object 6 0.*empty object/, make: () => makePdf({ set: { 6: "" }, startxref: 7 }) },
+  "агуулгын объект алга": { why: /^missing: object 20 0, needed by object 4 0$/, make: () => makePdf({ set: { 4: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents 20 0 R >>" }, size: 3 }) },
+  "фонт алга": { why: /^missing: object 20 0, needed by object 4 0$/, make: () => makePdf({ set: { 4: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 20 0 R >> >> /Contents 5 0 R >>" }, size: 3 }) },
+  "агуулга задрахгүй": { why: /^(?:stream: the contents of object 4 0 |qpdf: .*inflate)/, make: () => makePdf({ set: { 5: packedContent((z) => z.fill(0xff, 2, 12)) }, size: 3 }) },
+  "агуулгын төгсгөл гэмтсэн": { why: /^stream: the contents of object 4 0 /, make: () => makePdf({ set: { 5: packedContent((z) => z.fill(0xff, z.length - 12)) }, size: 3 }) },
+  "stream-ийн төгсгөл алга": { why: /^qpdf: .*object 5 0.*expected endstream/, make: () => makePdf({ set: { 5: `<< /Length 9999 >>\nstream\n${content(1)}` }, startxref: 7 }) },
   // Catalog, хуудасны мод файлын эхэнд бүтэн, 2-р хуудаснаас хойш тасарсан.
-  "тасарсан, мод бүтэн": () => bytes(latin1(makePdf()).split("6 0 obj")[0]),
+  "тасарсан, мод бүтэн": { why: /^qpdf: .*EOF after endobj/, make: () => bytes(latin1(makePdf()).split("6 0 obj")[0]) },
+  // qpdf файлын хэмжээ/3-аас их дугаартай объектыг xref-ээс чимээгүй хаядаг.
+  "каталогийн объект алга (хэт том дугаар)": { why: /^missing: object 5000 0, needed by object 1 0$/, make: () => makePdf({ catalog: "/Names 5000 0 R", far: [5000, "<< /Dests << >> >>"] }) },
+  "Info алга": { why: /^missing: object 20 0, needed by the trailer$/, make: () => makePdf({ trailer: "/Info 20 0 R", size: 3 }) },
+  "null-тай массив доторх алга болсон лавлагаа": { why: /^missing: object 20 0, needed by object 8 0$/, make: () => edit(directNull({ size: 3 }), "[null 9 0 R]", "[null 20 0 R]") },
+  "hybrid, далд объект нь чөлөөт": { why: /^missing: object 8 0, needed by object 1 0$/, make: () => hybrid({ free: true }) },
 };
 /** Xref сэргээхэд аль объект хүчинтэй нь тодорхойгүй → REVISION_UNDECIDED. */
 export const ambiguous = {
   "олон хувилбар + буруу startxref": () => bytes(update({ startxref: 7 })),
   "сүүлийн хувилбар нь тасарсан": () => { const s = update(); return bytes(s.slice(0, s.lastIndexOf("xref\n5 1"))); },
+  // qpdf дугааргүй startxref-ийг алгасаж өмнөх хувилбарыг анхааруулгагүй уншдаг.
+  "сүүлийн startxref дугааргүй": () => bytes(withoutNumber(update())),
+  "startxref түлхүүрийн араас тасарсан": () => { const s = update(); return bytes(s.slice(0, s.lastIndexOf("startxref") + 9)); },
+  "linearized + буруу startxref": () => linearized({ startxref: 7 }),
+  "hybrid + буруу startxref": () => hybrid({ startxref: 7 }),
   "object stream дахь шинэ хувилбар": () => makeObjStmPdf({ id: 3, extra: ["<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>"], startxref: 7 }),
   "хавсаргасан PDF": () => makePdf({ extra: [stream("/Type /EmbeddedFile", latin1(makePdf()))], startxref: 7 }),
   "хавсаргасан PDF, толгойгүй, дугаар нь давхцаагүй": () => makePdf({ extra: [stream("/Type /EmbeddedFile", "x\n30 0 obj\n<< /A 1 >>\nendobj\n")], startxref: 7 }),
 };
 /** Засагдах ёстой эвдрэлүүд. */
 export const damaged = {
+  "DecodeParms дахь null + буруу startxref": () => directNull({ startxref: 7 }),
+  "startxref дугааргүй": () => bytes(withoutNumber(latin1(makePdf()))),
+  "xref мөр уншигдахгүй": () => edit(makePdf(), "65535 f \n00000000", "65535 f \nxxxxxxxx"),
+  "xref мөрийн хэлбэр буруу": () => edit(makePdf({ size: 3 }), "65535 f \n0", "65535 f \n "),
+  "linearized, буруу /Size": () => linearized({ size: 3 }),
+  "hybrid, буруу /Size": () => hybrid({ size: 3 }),
+  "лавлагаагүй объект алга": () => makePdf({ far: [5000, "<< /A 1 >>"], size: 3 }),
   // Жинхэнэ тохиолдлын хэлбэр: /Size 68, хамгийн их дугаар 221, xref бүтэн.
   "/Size 68, 221 объект": () => makePdf({ size: 68, extra: Array.from({ length: 214 }, (_, i) => `<< /A ${i} >>`) }),
   "олон хувилбар, xref бүтэн, буруу /Size": () => bytes(update({ size: 3 })),

@@ -1,6 +1,7 @@
 // Засварын өмнөх/дараах шалгалт: PDF-д гарын үсэг эсвэл шифрлэлтийн ул мөр байгаа эсэх. Эвдэрсэн файлыг parser-аар
 // уншиж болохгүй тул байтаар хайна: нэр бүрийг (`#xx` тайлж) бүх байрлалаас, object stream бүрийг задалж. Шийдэж чадахгүй
 // бол SIGNATURE_UNDECIDED (fail-closed): засвар нь файлыг дахин бичдэг тул өмнөх гарын үсгийг эвдэнэ.
+// Worker дотор ажиллана (dist/repair/scan.global.js → asset-ийн scan.js): timeoutMs, signal энд ч үйлчилнэ.
 
 import { fromLatin1 } from "../pades/bytes.js";
 import { zlibInflateStrict } from "../pades/pdf/inflate.js";
@@ -85,7 +86,7 @@ function scanNames(b: Uint8Array, text: string, objStms?: number[]): SignatureFi
       if (!v || v[2] !== undefined || Number(v[1]) & 2) found = "SIGNATURE_UNDECIDED";
     } else if (value === "Sig") {
       if (i < checkedTo) continue; // энэ объектыг аль хэдийн шалгасан
-      const start = objectStart(text, i);
+      const start = objectStart(text, i, checkedTo);
       checkedTo = objectEnd(text, i);
       const f = signatureFields(b, start, checkedTo);
       if (f === "value") return "SIGNED";
@@ -95,12 +96,13 @@ function scanNames(b: Uint8Array, text: string, objStms?: number[]): SignatureFi
   return found;
 }
 
-/** `at`-ыг агуулсан объектын эхлэл (`N G obj` / `endobj`-ийн араас). */
-function objectStart(text: string, at: number): number {
-  for (let k = text.lastIndexOf("obj", at); k >= 0; k = k > 0 ? text.lastIndexOf("obj", k - 1) : -1) {
-    if (/(?:\d\s*|end)$/.test(text.slice(Math.max(0, k - 8), k))) return k + 3;
+/** `at`-ыг агуулсан объектын эхлэл (`N G obj` / `endobj`-ийн араас); `floor`-оос (өмнөх мужийн төгсгөл) цааш ухрахгүй. */
+function objectStart(text: string, at: number, floor: number): number {
+  const part = text.slice(floor, at);
+  for (let k = part.lastIndexOf("obj"); k >= 0; k = k > 0 ? part.lastIndexOf("obj", k - 1) : -1) {
+    if (/(?:\d\s*|end)$/.test(text.slice(Math.max(0, floor + k - 8), floor + k))) return floor + k + 3;
   }
-  return 0;
+  return floor;
 }
 
 function objectEnd(text: string, at: number): number {
@@ -135,7 +137,7 @@ function signatureFields(b: Uint8Array, start: number, end: number): "value" | "
   };
   let i = start;
   for (;;) {
-    i = skip(b, i);
+    i = skip(b, i, end);
     if (i >= end) break;
     const c = b[i]!;
     if (c === 0x2f) {
@@ -167,8 +169,9 @@ function signatureFields(b: Uint8Array, start: number, end: number): "value" | "
       i += c === 0x3e ? 2 : 1;
     } else if (c === 0x3c) {
       value();
-      i = b.indexOf(0x3e, i) + 1;
-      if (i === 0) return "unknown";
+      while (i < end && b[i] !== 0x3e) i++;
+      if (i >= end) return "unknown";
+      i++;
     } else if (isDelim(c)) {
       return "unknown";
     } else {
@@ -183,7 +186,7 @@ function signatureFields(b: Uint8Array, start: number, end: number): "value" | "
 /**
  * Object stream бүрийг задалж доторх нэрсийг шалгана. Объект бүрийн толийг токеноор уншина: мөр, тайлбар доторх `stream`, `>>`
  * төөрөгдүүлэхгүй. Уншсан толинд хамаарахгүй `/ObjStm` нэр үлдвэл, эсвэл `endstream` алга бол шийдэгдээгүй. Байт бүр нэг л
- * удаа уншигдана (муж давхцахгүй) — үндсэн thread-ийг гацаахгүй.
+ * удаа уншигдана (муж давхцахгүй).
  */
 function scanObjectStreams(b: Uint8Array, text: string, objStms: number[]): SignatureFinding | null {
   /** `objStms`-ийн хэд нь шалгагдсан; дарааллаар таарах ёстой. */
@@ -201,11 +204,12 @@ function scanObjectStreams(b: Uint8Array, text: string, objStms: number[]): Sign
       continue;
     }
     let s = skip(b, next);
+    next = s; // тайлбарыг дахин уншихгүй
     if (!text.startsWith("stream", s)) continue;
-    const keys = names(b, start, next);
+    const keys = names(b, start, dict.end);
     if (!keys.has("ObjStm") && !(keys.has("First") && keys.has("N"))) continue;
     if (objStms[read]! < start) return "SIGNATURE_UNDECIDED";
-    while (objStms[read]! < next) read++;
+    while (objStms[read]! < dict.end) read++;
     s += 6;
     if (b[s] === 0x0d) s++;
     if (b[s] === 0x0a) s++;
@@ -273,9 +277,10 @@ function dictEnd(b: Uint8Array, at: number): { ok: boolean; end: number } {
 /** Мужийн нэрс → нэрийн төгсгөлийн байрлал (сүүлийнх). */
 function names(b: Uint8Array, start: number, end: number): Map<string, number> {
   const out = new Map<string, number>();
-  for (let i = b.indexOf(0x2f, start); i >= 0 && i < end; i = b.indexOf(0x2f, i + 1)) {
-    const n = readName(b, i);
-    out.set(n.name, n.end);
+  const part = b.subarray(start, end);
+  for (let i = part.indexOf(0x2f); i >= 0; i = part.indexOf(0x2f, i + 1)) {
+    const n = readName(part, i);
+    out.set(n.name, start + n.end);
   }
   return out;
 }

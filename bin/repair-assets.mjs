@@ -4,7 +4,7 @@
 //
 //   <хавтас>/manifest.json                    — богино кэш (no-cache): хувилбар, файл бүрийн хэмжээ, sha256
 //   <хавтас>/qpdf-<хувилбар>-<hash>/          — урт кэш (immutable); <hash> = бүх файлын агуулга
-//       eid-repair.worker.js, qpdf.js, qpdf.wasm (+ .br, .gz), NOTICE.txt, LICENSES.txt
+//       eid-repair.worker.js, scan.js, qpdf.js, qpdf.wasm (+ .br, .gz), NOTICE.txt, LICENSES.txt
 //
 // `repairPdf(pdf, { assetsBase: "<URL>/" })` нь <хавтас>-ын URL-ийг авна. Хуучин хувилбарын дэд хавтсыг устгана.
 // qpdf.wasm нь албан ёсны эх кодоос CI-д угсрагдсан (scripts/qpdf-wasm/).
@@ -22,11 +22,11 @@ if (!out || process.argv.length > 3) {
   process.exit(2);
 }
 const bin = fileURLToPath(new URL(".", import.meta.url));
-const FILES = { "eid-repair.worker.js": "eid-repair.worker.js", "qpdf.js": "repair/qpdf.js", "qpdf.wasm": "repair/qpdf.wasm" };
+const FILES = { "eid-repair.worker.js": "eid-repair.worker.js", "scan.js": "../dist/repair/scan.global.js", "qpdf.js": "repair/qpdf.js", "qpdf.wasm": "repair/qpdf.wasm" };
 const LICENSES = join(bin, "repair/LICENSES.txt");
 for (const f of [...Object.values(FILES).map((x) => join(bin, x)), LICENSES]) {
   if (!existsSync(f)) {
-    console.error(`${f} алга — npm багцад байх ёстой; репо дотор бол scripts/qpdf-wasm/build.sh`);
+    console.error(`${f} алга — npm багцад байх ёстой; репо дотор бол npm run build, scripts/qpdf-wasm/build.sh`);
     process.exit(1);
   }
 }

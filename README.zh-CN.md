@@ -1332,14 +1332,14 @@ try {
 ```
 
 `repairPdf(file, { assetsBase, signal?, timeoutMs? })` → `{ pdf, pages, warnings }`。每个文件使用新的 Web Worker，在完成、取消
-（`AbortError`）或超过 `timeoutMs`（默认 30 秒，不含 asset 下载时间）时终止。输入和输出各 ≤ 10 223 616 字节（§3d `prepare`），WASM 内存
+（`AbortError`）或超过 `timeoutMs`（默认 30 秒，包括签名扫描，不含 asset 下载时间）时终止。输入和输出各 ≤ 10 223 616 字节（§3d `prepare`），WASM 内存
 ≤ 256 MiB。SDK 会对输出执行与 `/pades` 相同的结构检查，并要求页数 > 0。页面内容 stream 原样复制。
 
 **只有能证明可见内容没有丢失或被替换时才会修复。** 以下情况会被拒绝：
-- `CONTENT_LOST`——页面缺失或损坏，或 `/Count` 不符；文件被截断；页面所需的对象（内容、字体、图像）不在文件中；内容 stream 无法解码或长度错误；
+- `CONTENT_LOST`——页面缺失或损坏，或 `/Count` 不符；文件被截断；文档引用的对象（从 `/Root` 和 `/Info` 开始）不在文件中；内容 stream 无法解码或长度错误；
   qpdf 12.4.4 给出了已知无害列表之外的任何警告。图像和字体 stream 按字节复制，不解码检查。
 - `REVISION_UNDECIDED`——需要重建 xref，但某个对象被定义两次（包括 object stream 中的对象）、存在多个修订版本（linearized 和 hybrid 文件也算），
-  或附有未压缩的 PDF；最后一个修订版本被截断时也是如此。xref 链完整的多修订版本文件（例如仅 `/Size` 错误）可以修复。
+  或附有未压缩的 PDF；最后一个修订版本被截断或其 `startxref` 缺少数字时也是如此。xref 链完整的多修订版本文件（例如仅 `/Size` 错误）可以修复。
 
 **已签名和已加密的文件不会被修复**——重写会破坏之前的签名。原始文件（解压其 object stream）、qpdf 读取的对象以及输出都会被检查：
 签名字典、`/ByteRange`、`/Perms`、有值的签名字段 → `SIGNED`；`/Encrypt` → `ENCRYPTED`；无法解压的 object stream、损坏的签名字段、

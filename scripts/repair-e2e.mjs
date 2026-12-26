@@ -38,11 +38,13 @@ const placement = (pdf) => pades.suggestPlacement(pdf, RECT).then(() => "ok", (e
 
 const files = {
   ...Object.fromEntries(Object.entries(fx.damaged).map(([k, f]) => [k, f()])),
-  ...Object.fromEntries(Object.entries({ ...fx.lost, ...fx.ambiguous }).map(([k, f]) => [k, f()])),
+  ...Object.fromEntries(Object.entries(fx.lost).map(([k, f]) => [k, f.make()])),
+  ...Object.fromEntries(Object.entries(fx.ambiguous).map(([k, f]) => [k, f()])),
   noEndstream: fx.hostile("1 0 obj<</Type/ObjStm>>stream\n"),
   "object stream + буруу startxref": fx.makeObjStmPdf({ extra: ["<< /A 1 >>"], startxref: 7 }),
   "хоосон гарын үсгийн талбар": fx.emptyField(),
   "эвдрээгүй": fx.makePdf(),
+  "эвдрээгүй, DecodeParms дахь null": fx.directNull(),
   truncated: fx.truncated(),
   "not a pdf": new TextEncoder().encode("PK\u0003\u0004 энэ PDF биш ".repeat(50)),
   signed: fx.signed(),
@@ -52,7 +54,7 @@ const files = {
   oversize: new Uint8Array(10_223_617).fill(0x20),
   heavy: fx.heavy(),
 };
-const REPAIRED = [...Object.keys(fx.damaged), "object stream + буруу startxref", "хоосон гарын үсгийн талбар", "эвдрээгүй"];
+const REPAIRED = [...Object.keys(fx.damaged), "object stream + буруу startxref", "хоосон гарын үсгийн талбар", "эвдрээгүй", "эвдрээгүй, DecodeParms дахь null"];
 
 const PAGE = `<!doctype html><meta charset="utf-8"><title>repair e2e</title><body><script type="module" nonce="${NONCE}">
 import * as r from "/app.js";
@@ -75,11 +77,11 @@ window.run = async (name, { abort, timeoutMs, assetsBase = "/eid-repair/" } = {}
     return { ok: true, ms: Math.round(performance.now() - t), pages: x.pages, warnings: x.warnings, pdf: b64(x.pdf), live: window.live };
   } catch (e) { return { ok: false, name: e.name, code: e.code, retryable: e.retryable, message: e.message + " ← " + String(e.cause?.message ?? e.cause), live: window.live }; }
 };
-// SDK-ийн түүхий шалгалтыг алгасаж worker-т шууд: native тал өөрөө татгалзах ёстой.
+// Түүхий шалгалтгүй (/no-scan/ — scan.js нь юу ч олдоггүй) worker-т шууд: native тал өөрөө татгалзах ёстой.
 window.native = async (name, dir, maxOutput = 10223616) => {
   const pdf = (await get(name)).buffer;
-  const wasm = await (await fetch("/eid-repair/" + dir + "qpdf.wasm")).arrayBuffer();
-  const w = new Native("/eid-repair/" + dir + "eid-repair.worker.js");
+  const wasm = await (await fetch("/no-scan/" + dir + "qpdf.wasm")).arrayBuffer();
+  const w = new Native("/no-scan/" + dir + "eid-repair.worker.js");
   const res = await new Promise((ok) => { w.onmessage = (e) => ok(e.data); w.onerror = (e) => ok({ type: "error", message: e.message }); w.postMessage({ wasm, pdf, maxOutput }); });
   w.terminate();
   return { type: res.type, code: res.code, message: res.message };
@@ -103,7 +105,7 @@ try {
   check(!/\beval\(|new Function\(/.test(glue), "qpdf.js: eval / new Function үгүй");
   const pack = spawnSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: root, encoding: "utf8" });
   const packed = new Set(JSON.parse(pack.stdout)[0].files.map((f) => f.path));
-  const want = ["bin/repair/qpdf.js", "bin/repair/qpdf.wasm", "bin/repair/LICENSES.txt", "bin/repair-assets.mjs", "bin/eid-repair.worker.js", "dist/repair.js", "dist/repair.d.ts"];
+  const want = ["bin/repair/qpdf.js", "bin/repair/qpdf.wasm", "bin/repair/LICENSES.txt", "bin/repair-assets.mjs", "bin/eid-repair.worker.js", "dist/repair.js", "dist/repair/scan.global.js", "dist/repair.d.ts"];
   check(want.every((f) => packed.has(f)), `npm багцад ${want.filter((f) => !packed.has(f)).join(", ") || "бүгд бий"}`);
 
   await build({ entryPoints: [join(root, "dist/repair.js")], outfile: join(tmp, "app.js"), bundle: true, minify: true, format: "esm", platform: "browser", target: "es2022", logLevel: "error" });
@@ -120,11 +122,11 @@ try {
     }
     if (u.startsWith("/pdf/")) return files[u.slice(5)] ? res.end(files[u.slice(5)]) : res.writeHead(404).end();
     // /no-wasm/ — worker-ийн CSP-д 'wasm-unsafe-eval' мартсан тохиолдол.
-    const f = join(tmp, normalize(u.replace(/^\/no-wasm\//, "/eid-repair/")));
+    const f = join(tmp, normalize(u.replace(/^\/no-(?:wasm|scan)\//, "/eid-repair/")));
     if (!existsSync(f) || statSync(f).isDirectory()) return res.writeHead(404).end();
     const csp = f.endsWith(".js") ? { "Content-Security-Policy": u.startsWith("/no-wasm/") ? "default-src 'none'; script-src 'self'" : WORKER_CSP } : {};
     res.writeHead(200, { ...csp, "Content-Type": types[extname(f)] ?? "application/octet-stream" });
-    res.end(readFileSync(f));
+    res.end(u.startsWith("/no-scan/") && u.endsWith("/scan.js") ? "var eidRepairScan = { findSignature: function () { return null; } };" : readFileSync(f));
   });
   await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
   const browser = await (process.env.BROWSER === "webkit" ? webkit : chromium).launch();
@@ -141,7 +143,7 @@ try {
     const G = join(root, "test/fixtures/pades/golden/pki/");
     const pem = (n) => new Uint8Array(new X509Certificate(readFileSync(G + n + ".pem")).raw);
     for (const name of REPAIRED) {
-      const intact = name === "эвдрээгүй";
+      const intact = name.startsWith("эвдрээгүй");
       const before = await placement(files[name]);
       check(intact ? before === "ok" : before === "PDF_INVALID", `${name}: засахаас өмнө suggestPlacement ${before}`);
       requests = [];
@@ -153,6 +155,8 @@ try {
       const text = fx.latin1(pdf);
       check(r.pages === 2 && text.includes(fx.content(1)) && text.includes(fx.content(2)), `${name}: 2 хуудас, агуулгын байт хэвээр`);
       if (name.startsWith("олон хувилбар")) check(text.includes(fx.UPDATED), `${name}: сүүлийн хувилбарын агуулга`);
+      if (name.includes("DecodeParms")) check(/\/DecodeParms \[ null \d+ 0 R \]/.test(text) && text.includes("/ColorTransform 1"), `${name}: массив хэвээр`);
+      if (name.startsWith("hybrid")) check(text.includes("/HideToolbar true"), `${name}: object stream дахь объект хэвээр`);
       // Толгойн өмнөх илүү байтыг qpdf анхааруулгагүй алгасдаг — тэнд зөвхөн REPAIRED_COPY.
       const silent = intact || name === "толгойн өмнөх илүү байт";
       const damage = r.warnings.find((w) => w.code === "DAMAGE_REPAIRED");
@@ -167,7 +171,8 @@ try {
     for (const [name, want] of [["truncated", "REPAIR_FAILED"], ["not a pdf", "REPAIR_FAILED"], ["signed", "SIGNED"], ["hidden", "SIGNED"], ["encrypted", "ENCRYPTED"], ["appendOnly", "SIGNATURE_UNDECIDED"], ["oversize", "INPUT_TOO_LARGE"], ["noEndstream", "SIGNATURE_UNDECIDED"],
       ...Object.keys(fx.lost).map((k) => [k, "CONTENT_LOST"]), ...Object.keys(fx.ambiguous).map((k) => [k, "REVISION_UNDECIDED"])]) {
       const r = await run(name);
-      check(!r.ok && r.code === want && r.live === 0, `${name}: ${r.ok ? "ЗАССАН" : `${r.code} (${r.message})`}`);
+      const why = fx.lost[name]?.why;
+      check(!r.ok && r.code === want && r.live === 0 && (!why || why.test(r.message.split(" ← ")[1])), `${name}: ${r.ok ? "ЗАССАН" : `${r.code} (${r.message})`}`);
     }
     // Native тал бие даан: түүхий шалгалтгүй ч гарын үсэг, шифрлэлтийг танина; гаралтын хязгаар.
     for (const [name, want, max] of [["signed", "SIGNED"], ["hidden", "SIGNED"], ["encrypted", "ENCRYPTED"], ["appendOnly", "SIGNATURE_UNDECIDED"], ["буруу startxref", "OUTPUT_TOO_LARGE", 500]]) {

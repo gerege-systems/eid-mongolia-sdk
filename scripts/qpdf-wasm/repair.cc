@@ -14,12 +14,14 @@
 #include <qpdf/QPDFWriter.hh>
 #include <zlib.h>
 
-#include <cctype>
 #include <cstring>
 #include <exception>
+#include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace
@@ -154,7 +156,7 @@ namespace
             "applications",
             "extraneous whitespace seen before xref",
             "accepting invalid xref table entry",
-            // The object reads as null: complete() refuses if a page needs it.
+            // The object reads as null: missing() refuses if anything refers to it.
             "object has offset 0 - a common error handled correctly by qpdf and most other applications",
             // Reconstruction and what starts it.
             "file is damaged",
@@ -187,11 +189,52 @@ namespace
         return is_space(c) || std::strchr("()<>[]{}/%", c) != nullptr;
     }
 
+    bool
+    is_digit(char c)
+    {
+        return c >= '0' && c <= '9';
+    }
+
+    // The position after white space and comments.
+    size_t
+    skip(std::string_view text, size_t at)
+    {
+        for (; at < text.size(); ++at) {
+            if (text[at] == '%') {
+                while (at < text.size() && text[at] != '\n' && text[at] != '\r') {
+                    ++at;
+                }
+                if (at == text.size()) {
+                    break;
+                }
+            } else if (!is_space(text[at])) {
+                break;
+            }
+        }
+        return at;
+    }
+
+    // Reads a whole-token unsigned integer of at most 9 digits after white space, or returns -1.
+    int
+    integer(std::string_view text, size_t& at)
+    {
+        at = skip(text, at);
+        size_t const start = at;
+        while (at < text.size() && is_digit(text[at])) {
+            ++at;
+        }
+        if (at == start || at - start > 9 || (at < text.size() && !is_break(text[at]))) {
+            return -1;
+        }
+        return std::stoi(std::string(text.substr(start, at - start)));
+    }
+
     // What the raw bytes define, wherever it stands: also inside streams, where qpdf's reconstruction looks too.
     struct Raw
     {
         std::set<int> objects;
         bool ambiguous{false};    // an object defined twice, inside another one, or not readable as `N G obj`
+        bool no_offset{false};    // the last startxref has no number: qpdf falls back to an earlier one
         bool after_xref{false};   // objects after the last startxref: a later revision that was cut off
         int trailers{0};
         int startxrefs{0};
@@ -239,6 +282,10 @@ namespace
                     break;
                 }
             }
+            if (startxrefs > 0) {
+                size_t at = last_startxref + 9;
+                no_offset = at >= size || !is_space(text[at]) || integer(text, at) < 0;
+            }
             after_xref = startxrefs > 0 && last_object > last_startxref;
         }
 
@@ -254,7 +301,7 @@ namespace
                     --end;
                 }
                 size_t start = end;
-                while (start > 0 && end - start < 10 && std::isdigit(static_cast<unsigned char>(text[start - 1]))) {
+                while (start > 0 && end - start < 10 && is_digit(text[start - 1])) {
                     --start;
                 }
                 if (end == at || start == end || end - start > 9) {
@@ -267,35 +314,40 @@ namespace
         }
     };
 
-    // Adds the members of an object stream; false if it is unreadable or a member is already defined.
-    bool
-    members(QPDFObjectHandle stream, std::set<int>& objects)
+    // The decoded object stream and where its members start, in the order of its header.
+    struct Members
     {
-        auto n = stream.getDict().getKey("/N");
-        if (!n.isInteger()) {
-            return false;
+        std::shared_ptr<Buffer> buffer;
+        std::vector<std::pair<int, size_t>> starts;
+
+        std::string_view
+        text() const
+        {
+            return {reinterpret_cast<char const*>(buffer->getBuffer()), buffer->getSize()};
         }
-        auto const buffer = stream.getStreamData(qpdf_dl_specialized);
-        std::string_view const text(reinterpret_cast<char const*>(buffer->getBuffer()), buffer->getSize());
-        size_t at = 0;
-        auto next = [&text, &at]() {
-            while (at < text.size() && is_space(text[at])) {
-                ++at;
-            }
-            size_t const start = at;
-            while (at < text.size() && at - start < 10 && text[at] >= '0' && text[at] <= '9') {
-                ++at;
-            }
-            return at == start || at - start > 9 ? -1 : std::stoi(std::string(text.substr(start, at - start)));
-        };
-        for (long long i = 0; i < n.getIntValue(); ++i) {
-            int const id = next();
-            if (id < 0 || next() < 0 || !objects.insert(id).second) {
+
+        // False if the header is unreadable.
+        bool
+        read(QPDFObjectHandle stream)
+        {
+            auto n = stream.getDict().getKey("/N");
+            auto first = stream.getDict().getKey("/First");
+            if (!n.isInteger() || !first.isInteger() || first.getIntValue() < 0) {
                 return false;
             }
+            buffer = stream.getStreamData(qpdf_dl_specialized);
+            size_t at = 0;
+            for (long long i = 0; i < n.getIntValue(); ++i) {
+                int const id = integer(text(), at);
+                int const offset = id < 0 ? -1 : integer(text(), at);
+                if (offset < 0) {
+                    return false;
+                }
+                starts.emplace_back(id, static_cast<size_t>(first.getIntValue()) + static_cast<size_t>(offset));
+            }
+            return true;
         }
-        return true;
-    }
+    };
 
     // After a reconstruction qpdf's choice is safe only if there was nothing to choose: one definition of every object,
     // one trailer, no embedded PDF in clear.
@@ -325,9 +377,16 @@ namespace
             auto dict = oh.getDict();
             auto type = dict.getKey("/Type");
             trailers += type.isNameAndEquals("/XRef");
-            if ((type.isNameAndEquals("/ObjStm") || (dict.hasKey("/First") && dict.hasKey("/N"))) &&
-                !members(oh, raw.objects)) {
-                return false;
+            if (type.isNameAndEquals("/ObjStm") || (dict.hasKey("/First") && dict.hasKey("/N"))) {
+                Members members;
+                if (!members.read(oh)) {
+                    return false;
+                }
+                for (auto const& [id, start]: members.starts) {
+                    if (!raw.objects.insert(id).second) {
+                        return false;
+                    }
+                }
             }
         }
         return trailers <= 1;
@@ -403,69 +462,242 @@ namespace
         return stream.pipeStreamData(&discard, &filtered, 0, qpdf_dl_generalized) && filtered;
     }
 
-    // Everything the pages lead to is there. qpdf reads a reference to a missing object as null, without a warning, so a
-    // null counts as lost, except in a destination ([page /XYZ null null null]) and in keys that show nothing.
-    // Page contents and form XObjects must also decode; other streams (images, fonts) are copied, not decoded.
+    // The references in the first object of `text`, except /Length (qpdf resolves it while reading). False if the object
+    // does not end.
     bool
-    complete(QPDFObjectHandle root)
+    references(std::string_view text, std::vector<QPDFObjGen>& out)
     {
-        std::vector<QPDFObjectHandle> todo;
-        QPDFObjGen::set seen;
-        for (auto const& [key, value]: root.getDictAsMap()) {
-            if (key == "/Pages" || key == "/AcroForm" || key == "/OCProperties") {
-                if (value.isNull()) {
-                    return false;
-                }
-                todo.emplace_back(value);
-            }
-        }
-        while (!todo.empty()) {
-            auto oh = todo.back();
-            todo.pop_back();
-            if (oh.isIndirect() && !seen.add(oh.getObjGen())) {
-                continue;
-            }
-            if (oh.isArray()) {
-                auto const items = oh.getArrayAsVector();
-                bool const destination = items.size() > 1 && items[1].isName() &&
-                    (items[1].getName() == "/XYZ" || items[1].getName().rfind("/Fit", 0) == 0);
-                for (auto const& item: items) {
-                    if (!item.isNull()) {
-                        todo.emplace_back(item);
-                    } else if (!destination) {
-                        return false;
+        size_t depth = 0;
+        std::vector<int> numbers;
+        bool length = false; // the last token was the name /Length
+        size_t at = 0;
+        while ((at = skip(text, at)) < text.size()) {
+            char const c = text[at];
+            bool const twice = at + 1 < text.size() && text[at + 1] == c;
+            if (is_digit(c)) {
+                numbers.push_back(integer(text, at));
+                if (numbers.back() < 0) { // a real number, or too long to refer to anything
+                    numbers.clear();
+                    while (at < text.size() && !is_break(text[at])) {
+                        ++at;
                     }
                 }
                 continue;
             }
-            if (oh.isStream()) {
-                auto dict = oh.getDict();
-                if (dict.getKey("/Subtype").isNameAndEquals("/Form") && !decodes(oh)) {
+            if (c == 'R' && numbers.size() >= 2 && (at + 1 == text.size() || is_break(text[at + 1]))) {
+                if (!length) {
+                    out.emplace_back(numbers[numbers.size() - 2], numbers.back());
+                }
+                ++at;
+            } else if (c == '(') {
+                int open = 0;
+                do {
+                    if (text[at] == '\\') {
+                        ++at;
+                    } else {
+                        open += text[at] == '(' ? 1 : text[at] == ')' ? -1 : 0;
+                    }
+                    ++at;
+                } while (open > 0 && at < text.size());
+                if (open > 0) {
                     return false;
                 }
-                oh = dict;
-            }
-            if (!oh.isDictionary()) {
+            } else if (c == '[' || (c == '<' && twice)) {
+                ++depth;
+                at += c == '[' ? 1 : 2;
+            } else if (c == ']' || (c == '>' && twice)) {
+                if (depth == 0) {
+                    return false;
+                }
+                --depth;
+                at += c == ']' ? 1 : 2;
+            } else if (c == '<') {
+                at = text.find('>', at);
+                if (at == std::string_view::npos) {
+                    return false;
+                }
+                ++at;
+            } else {
+                size_t const start = at++;
+                while (at < text.size() && !is_break(text[at])) {
+                    ++at;
+                }
+                length = text.substr(start, at - start) == "/Length";
+                numbers.clear();
+                if (depth == 0) {
+                    return true;
+                }
                 continue;
             }
-            if (oh.getKey("/Type").isNameAndEquals("/Page") && oh.hasKey("/Contents")) {
+            length = false;
+            numbers.clear();
+            if (depth == 0) {
+                return true;
+            }
+        }
+        return depth == 0;
+    }
+
+    // The same references in the object as qpdf read it. A reference it could not follow is a direct null there.
+    size_t
+    references(QPDFObjectHandle oh, int depth)
+    {
+        size_t total = 0;
+        auto add = [&total, depth](QPDFObjectHandle const& value) {
+            total += value.isIndirect() ? 1 : depth < max_depth ? references(value, depth + 1) : 0;
+        };
+        if (oh.isStream()) {
+            oh = oh.getDict();
+        }
+        if (oh.isDictionary()) {
+            for (auto const& [key, value]: oh.getDictAsMap()) {
+                if (key != "/Length") {
+                    add(value);
+                }
+            }
+        } else if (oh.isArray()) {
+            for (auto const& value: oh.getArrayAsVector()) {
+                add(value);
+            }
+        }
+        return total;
+    }
+
+    // The text of an object in the file, through the xref that qpdf uses.
+    class Source
+    {
+      public:
+        Source(QPDF& pdf, std::string_view all) :
+            pdf(pdf),
+            table(pdf.getXRefTable()),
+            file(all)
+        {
+            // Offsets count from the header, as in qpdf.
+            for (size_t at = all.find("%PDF-"); at < 1024; at = all.find("%PDF-", at + 1)) {
+                size_t p = at + 5;
+                while (p < all.size() && is_digit(all[p])) {
+                    ++p;
+                }
+                if (p > at + 5 && p + 1 < all.size() && all[p] == '.' && is_digit(all[p + 1])) {
+                    file = all.substr(at);
+                    break;
+                }
+            }
+        }
+
+        std::string_view
+        at(long long offset) const
+        {
+            return offset > 0 && static_cast<size_t>(offset) < file.size() ? file.substr(static_cast<size_t>(offset))
+                                                                          : std::string_view();
+        }
+
+        // Empty if the file does not have the object.
+        std::string_view
+        find(QPDFObjGen og)
+        {
+            auto const entry = table.find(og);
+            if (entry == table.end()) {
+                return {};
+            }
+            if (entry->second.getType() == 1) {
+                auto const text = at(entry->second.getOffset());
+                size_t p = 0;
+                if (integer(text, p) != og.getObj() || integer(text, p) != og.getGen()) {
+                    return {};
+                }
+                p = skip(text, p);
+                return text.substr(p, 3) == "obj" ? text.substr(skip(text, p + 3)) : std::string_view();
+            }
+            int const id = entry->second.getObjStreamNumber();
+            auto [known, added] = streams.try_emplace(id);
+            auto& members = known->second;
+            if (added) {
+                auto stream = pdf.getObject(id, 0);
+                if (!stream.isStream() || !members.read(stream)) {
+                    members.starts.clear();
+                }
+                for (size_t i = 0; i < members.starts.size(); ++i) {
+                    index.try_emplace({id, members.starts[i].first}, i);
+                }
+            }
+            auto const member = index.find({id, og.getObj()});
+            if (member == index.end()) {
+                return {};
+            }
+            auto const text = members.text();
+            size_t const start = members.starts[member->second].second;
+            size_t const end =
+                member->second + 1 < members.starts.size() ? members.starts[member->second + 1].second : text.size();
+            if (start >= end || end > text.size()) {
+                return {};
+            }
+            auto const body = text.substr(start, end - start);
+            return body.substr(skip(body, 0));
+        }
+
+      private:
+        QPDF& pdf;
+        std::map<QPDFObjGen, QPDFXRefEntry> table;
+        std::string_view file;
+        std::map<int, Members> streams;
+        std::map<std::pair<int, int>, size_t> index; // (object stream, object) -> position in Members::starts
+    };
+
+    // Everything the trailer leads to (Root and Info) is in the file and was read by qpdf; returns what is not, or "".
+    // qpdf turns a reference to an object it does not know into a direct null without a warning, the same as a `null`
+    // written in the file, which is legal. So the references come from the source text, not from qpdf's objects.
+    // Page contents and form XObjects must also decode; other streams (images, fonts) are copied, not decoded.
+    std::string
+    missing(QPDF& pdf, std::string_view file)
+    {
+        Source source(pdf, file);
+        std::vector<std::pair<QPDFObjGen, std::string>> todo; // object, the one that refers to it
+        QPDFObjGen::set seen;
+        auto follow = [&](std::string_view text, QPDFObjectHandle oh, std::string const& name) {
+            std::vector<QPDFObjGen> found;
+            if (!references(text, found) || found.size() != references(oh, 0)) {
+                return false;
+            }
+            for (auto const& og: found) {
+                if (seen.add(og)) {
+                    todo.emplace_back(og, name);
+                }
+            }
+            return true;
+        };
+        auto trailer = pdf.getTrailer();
+        auto const start = source.at(trailer.getParsedOffset());
+        if (start.substr(0, 2) != "<<" || !follow(start, trailer, "the trailer")) {
+            return "missing: the trailer was not read completely";
+        }
+        while (!todo.empty()) {
+            auto const [og, from] = todo.back();
+            todo.pop_back();
+            auto const name = "object " + og.unparse(' ');
+            auto const text = source.find(og);
+            if (text.empty()) {
+                return "missing: " + name + ", needed by " + from;
+            }
+            auto oh = pdf.getObject(og);
+            if ((oh.isNull() && text.substr(0, 4) != "null") || !follow(text, oh, name)) {
+                return "missing: " + name + " was not read completely";
+            }
+            if (oh.isStream()) {
+                if (oh.getDict().getKey("/Subtype").isNameAndEquals("/Form") && !decodes(oh)) {
+                    return "stream: " + name + " does not decode";
+                }
+            } else if (oh.isDictionary() && oh.getKey("/Type").isNameAndEquals("/Page")) {
                 auto contents = oh.getKey("/Contents");
                 auto const parts = contents.isArray() ? contents.getArrayAsVector() : std::vector{contents};
                 for (auto const& part: parts) {
-                    if (!decodes(part)) {
-                        return false;
+                    if (!part.isNull() && !decodes(part)) {
+                        return "stream: the contents of " + name + " do not decode";
                     }
                 }
             }
-            for (auto const& [key, value]: oh.getDictAsMap()) {
-                if (!value.isNull()) {
-                    todo.emplace_back(value);
-                } else if (key != "/Metadata" && key != "/PieceInfo" && key != "/Thumb") {
-                    return false;
-                }
-            }
         }
-        return true;
+        return "";
     }
 
     Status
@@ -507,7 +739,7 @@ namespace
             }
             collect();
             Raw raw(data, size);
-            if (raw.after_xref || (reconstructed && !single_revision(pdf, raw))) {
+            if (raw.after_xref || ((reconstructed || raw.no_offset) && !single_revision(pdf, raw))) {
                 message = "more than one candidate for an object or a revision";
                 return st_revision;
             }
@@ -517,10 +749,11 @@ namespace
             // qpdf flattens the page tree and corrects /Count when it drops a page, not always with a warning: a `null` kid
             // has no owner to report to. Nothing else here pushes attributes, so that is the trace it leaves.
             bool const whole = !pdf.everPushedInheritedAttributesToPages() &&
-                counted(root.getKey("/Pages"), 0, total) && total == pages && complete(root);
+                counted(root.getKey("/Pages"), 0, total) && total == pages;
+            std::string const lost = whole ? missing(pdf, {data, size}) : "page tree: a page is missing or damaged";
             collect();
-            if (!unknown.empty() || !whole) {
-                message = unknown.empty() ? "a page, or an object that a page needs, is missing or damaged" : unknown;
+            if (!unknown.empty() || !lost.empty()) {
+                message = unknown.empty() ? lost : "qpdf: " + unknown;
                 return st_lost;
             }
             if (pages == 0) {
@@ -538,7 +771,7 @@ namespace
             w.write();
             collect();
             if (!unknown.empty()) {
-                message = unknown;
+                message = "qpdf: " + unknown;
                 return st_lost;
             }
             return out.exceeded ? st_too_large : st_ok;

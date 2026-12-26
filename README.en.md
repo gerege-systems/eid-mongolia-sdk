@@ -1348,16 +1348,17 @@ try {
 ```
 
 `repairPdf(file, { assetsBase, signal?, timeoutMs? })` → `{ pdf, pages, warnings }`. Each file gets a new Web Worker, terminated when it
-finishes, is aborted (`AbortError`) or exceeds `timeoutMs` (default 30 s, not counting the asset download). Input and output are each
+finishes, is aborted (`AbortError`) or exceeds `timeoutMs` (default 30 s, including the signature scan, not counting the asset download). Input and output are each
 ≤ 10 223 616 bytes (§3d `prepare`), WASM memory ≤ 256 MiB. The SDK runs the same structure check as `/pades` on the output and
 requires at least one page. Page content streams are copied unchanged.
 
 **A file is repaired only when nothing visible can have been lost or swapped.** Refused:
-- `CONTENT_LOST` — a page is missing or damaged, or `/Count` does not match; the file is cut off; an object that a page needs (contents,
-  font, image) is not in the file; a content stream does not decode or has a wrong length; qpdf 12.4.4 gave any warning that is not on the
+- `CONTENT_LOST` — a page is missing or damaged, or `/Count` does not match; the file is cut off; an object referred to from the document
+  (starting at `/Root` and `/Info`) is not in the file; a content stream does not decode or has a wrong length; qpdf 12.4.4 gave any warning that is not on the
   list of known harmless ones. Image and font streams are copied byte for byte, not decoded.
 - `REVISION_UNDECIDED` — the xref has to be reconstructed, but an object is defined twice (object streams included), there is more than one
-  revision (also linearized and hybrid files), or a PDF is attached uncompressed; also when the last revision is cut off. A file with
+  revision (also linearized and hybrid files), or a PDF is attached uncompressed; also when the last revision is cut off or its `startxref` has no
+  number. A file with
   several revisions and an intact xref chain (for example only a wrong `/Size`) is repaired.
 
 **Signed and encrypted files are not repaired** — a rewrite would destroy the earlier signature. The raw file (with its object streams

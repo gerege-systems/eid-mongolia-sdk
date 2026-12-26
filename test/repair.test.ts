@@ -4,6 +4,7 @@ import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import vm from "node:vm";
 
 import * as repair from "../dist/repair.js";
 import { suggestPlacement } from "../dist/pades.js";
@@ -70,13 +71,14 @@ test("findSignature: object stream-ийн толин дахь мөр төөрө�
   assert.equal(find({ extra: ["<< /A /ObjStm >>"] }), "SIGNATURE_UNDECIDED");
 });
 
-test("findSignature: ~10 MB дайсагнасан файл хурдан дуусна (үндсэн thread)", () => {
-  for (const unit of ["<</Type/ObjStm>>stream\n", "1 0 obj<</Type/ObjStm>>stream\n", "1 0 obj<</Type/ObjStm/First 1/N 1", "1 0 obj<<(", "/Type%", "/First "]) {
+test("findSignature: ~10 MB дайсагнасан файл хурдан дуусна", () => {
+  const undecided = (u: string) => !["/First ", "1 0 obj<<>>%", "1 0 obj<<>>stream "].includes(u);
+  for (const unit of ["1 0 obj<<>>%", "1 0 obj<</FT/Sig%", "1 0 obj<</FT/Sig<", "1        obj/FT/Sig ", "1 0 obj<<>>stream ", "<</Type/ObjStm>>stream\n", "1 0 obj<</Type/ObjStm>>stream\n", "1 0 obj<</Type/ObjStm/First 1/N 1", "1 0 obj<<(", "/Type%", "/First "]) {
     const pdf = fx.hostile(unit);
     const t = performance.now();
     const f = repair.findSignature(pdf);
     const ms = performance.now() - t;
-    assert.ok(unit === "/First " ? f === null : f === "SIGNATURE_UNDECIDED", `${unit}: ${f}`);
+    assert.ok(f === (undecided(unit) ? "SIGNATURE_UNDECIDED" : null), `${unit}: ${f}`);
     assert.ok(ms < 5000, `${unit}: ${ms} мс`);
   }
 });
@@ -102,9 +104,9 @@ const sha = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
 const file = (b: Uint8Array) => ({ bytes: b.length, sha256: sha(b) });
 const manifest = (): Record<string, unknown> => ({
   format: 1, engine: "qpdf", version: "12.4.4", dir: DIR,
-  files: { "eid-repair.worker.js": file(WASM), "qpdf.js": file(WASM), "qpdf.wasm": file(WASM) },
+  files: { "eid-repair.worker.js": file(WASM), "scan.js": file(WASM), "qpdf.js": file(WASM), "qpdf.wasm": file(WASM) },
 });
-const done = (pdf: Uint8Array, pages = 2, message = "") => ({ type: "done", pdf: pdf.slice().buffer, pages, warnings: message ? message.split("\n").length : 0, message });
+const done = (pdf: Uint8Array, pages = 2, message = "") => ({ type: "done", scanned: true, pdf: pdf.slice().buffer, pages, warnings: message ? message.split("\n").length : 0, message });
 
 let fetched: string[] = [];
 let workers: FakeWorker[] = [];
@@ -171,13 +173,10 @@ test("бүтэн урсгал: хуулбар, REPAIRED_COPY үргэлж, worke
   assert.equal(workers.length, 2); // файл бүрд шинэ worker
 });
 
-test("орчин, оролт, гарын үсэг: сүлжээнд гарахаас өмнө татгалзана", async () => {
+test("орчин, оролт: сүлжээнд гарахаас өмнө татгалзана", async () => {
   const o = { assetsBase: BASE };
   await assert.rejects(repair.repairPdf(new Uint8Array(0), o), code("INPUT_TOO_LARGE"));
   await assert.rejects(repair.repairPdf(new Uint8Array(repair.MAX_REPAIR_BYTES + 1), o), code("INPUT_TOO_LARGE"));
-  await assert.rejects(repair.repairPdf(fx.signed(), o), code("SIGNED"));
-  await assert.rejects(repair.repairPdf(fx.signedInObjStm(), o), code("SIGNED"));
-  await assert.rejects(repair.repairPdf(fx.encryptedPdf(), o), code("ENCRYPTED"));
   await assert.rejects(repair.repairPdf(BAD, { ...o, timeoutMs: 0 }), RangeError);
   await assert.rejects(repair.repairPdf(BAD, { assetsBase: "" }), TypeError);
   delete g.Worker;
@@ -221,8 +220,7 @@ test("worker татгалзвал код нь дамжина; гаралтыг S
     assert.equal(workers.at(-1)!.terminated, true);
   }
   for (const [r, c] of [
-    [done(fx.signed()), "SIGNED"],
-    [done(fx.encryptedPdf()), "ENCRYPTED"],
+    [{ ...done(GOOD), scanned: undefined }, "REPAIR_FAILED"], // гарын үсгийн шалгалт хийгээгүй worker
     [done(BAD), "REPAIR_FAILED"],
     [done(GOOD, 3), "REPAIR_FAILED"],
     [done(fx.makePdf({ pages: 0 }), 0), "REPAIR_FAILED"],
@@ -230,6 +228,59 @@ test("worker татгалзвал код нь дамжина; гаралтыг S
   ] as const) {
     reply = r;
     await assert.rejects(repair.repairPdf(BAD, o), code(c));
+  }
+});
+
+// Жинхэнэ worker скрипт (bin) + dist-ийн scan.js, хуурамч qpdf: `output`-ийг буцаана.
+type Message = { type: string; code?: string; message?: string; pdf?: ArrayBuffer; scanned?: boolean };
+function realWorker(input: Uint8Array, output: Uint8Array, scan?: string): Promise<{ message: Message; qpdfCalls: number }> {
+  const read = (p: string) => readFileSync(new URL(p, import.meta.url), "utf8");
+  let qpdfCalls = 0;
+  return new Promise((resolve) => {
+    const at = 8 + input.length;
+    const heap = new Uint8Array(at + output.length);
+    const self: Record<string, unknown> = {
+      postMessage: (message: Message) => resolve({ message, qpdfCalls }),
+      createEidRepair: () => Promise.resolve({
+        HEAPU8: heap,
+        UTF8ToString: () => "",
+        _malloc: () => 8,
+        _eid_repair: () => { qpdfCalls++; heap.set(output, at); return 0; },
+        _eid_repair_message: () => 0,
+        _eid_repair_output: () => at,
+        _eid_repair_output_size: () => output.length,
+        _eid_repair_pages: () => 2,
+        _eid_repair_warnings: () => 0,
+      }),
+    };
+    self.self = self;
+    self.importScripts = (...names: string[]) => {
+      assert.deepEqual(names, ["scan.js", "qpdf.js"]);
+      vm.runInContext(scan ?? read("../dist/repair/scan.global.js"), ctx);
+    };
+    const ctx = vm.createContext(self);
+    vm.runInContext(read("../bin/eid-repair.worker.js"), ctx);
+    (self.onmessage as (e: unknown) => void)({ data: { wasm: new ArrayBuffer(0), pdf: input.slice().buffer, maxOutput: 1 << 24 } });
+  });
+}
+
+test("worker: түүхий шалгалт цэвэр гарахаас өмнө qpdf ажиллахгүй; гаралт ч шалгагдана", async () => {
+  const ok = await realWorker(BAD, GOOD);
+  assert.equal(ok.message.type, "done", ok.message.message);
+  assert.equal(ok.message.scanned, true);
+  assert.deepEqual(Buffer.from(ok.message.pdf!), Buffer.from(GOOD));
+  for (const [input, want] of [
+    [fx.signed(), "SIGNED"], [fx.signedInObjStm(), "SIGNED"], [fx.encryptedPdf(), "ENCRYPTED"],
+    [fx.hostile("1        obj/FT/Sig "), "SIGNATURE_UNDECIDED"],
+  ] as const) {
+    const r = await realWorker(input, GOOD);
+    assert.deepEqual([r.message.type, r.message.code, r.qpdfCalls], ["refused", want, 0]);
+  }
+  const broken = await realWorker(BAD, GOOD, "var eidRepairScan = { findSignature: function () { throw new Error('x'); } };");
+  assert.deepEqual([broken.message.type, broken.message.code, broken.qpdfCalls], ["refused", "SIGNATURE_UNDECIDED", 0]);
+  for (const [output, want] of [[fx.signed(), "SIGNED"], [fx.encryptedPdf(), "ENCRYPTED"]] as const) {
+    const r = await realWorker(BAD, output);
+    assert.deepEqual([r.message.type, r.message.code, r.qpdfCalls], ["refused", want, 1]);
   }
 });
 

@@ -11,9 +11,7 @@ import { MAX_INPUT_BYTES } from "./pades/limits.js";
 import { Incremental } from "./pades/pdf/incremental.js";
 import { checkStructure } from "./pades/pdf/nesting.js";
 import { walkPages } from "./pades/pdf/pagetree.js";
-import { findSignature, type SignatureFinding } from "./repair/scan.js";
-
-export { findSignature, type SignatureFinding };
+export { findSignature, type SignatureFinding } from "./repair/scan.js";
 
 /** Оролт ба гаралтын дээд хэмжээ — `/pades` `prepare`-ийнхтэй ижил (10 223 616 байт). */
 export const MAX_REPAIR_BYTES = MAX_INPUT_BYTES;
@@ -39,7 +37,7 @@ export type RepairErrorCode =
   | "ENCRYPTED"
   /** Гарын үсэггүй гэдгийг батлах боломжгүй — засахгүй. */
   | "SIGNATURE_UNDECIDED"
-  /** Хуудас, эсвэл хуудсанд хэрэгтэй объект/stream алга, гэмтсэн (тасарсан файл), эсвэл qpdf үл мэдэгдэх гэмтэл мэдээлсэн. */
+  /** Хуудас, эсвэл баримтаас (Root, Info) лавласан объект файлд алга, агуулга гэмтсэн (тасарсан файл), эсвэл qpdf үл мэдэгдэх гэмтэл мэдээлсэн. */
   | "CONTENT_LOST"
   /** Xref сэргээх үед аль хувилбар хүчинтэй нь тодорхойгүй: объект давхардсан, олон хувилбартай, эсвэл задгай хавсаргасан PDF-тэй. */
   | "REVISION_UNDECIDED"
@@ -82,7 +80,7 @@ export interface RepairPdfOptions {
   assetsBase: string;
   /** Цуцлах: таталт зогсож, worker устана. */
   signal?: AbortSignal;
-  /** Worker-ийн ажиллах дээд хугацаа (анхдагч 30 000 мс; asset татах хугацаа орохгүй). Хэтэрвэл worker устаж `TIMEOUT`. */
+  /** Worker-ийн ажиллах дээд хугацаа, гарын үсгийн хайлт орно (анхдагч 30 000 мс; asset татах хугацаа орохгүй). Хэтэрвэл worker устаж `TIMEOUT`. */
   timeoutMs?: number;
 }
 
@@ -95,7 +93,7 @@ export interface RepairPdfResult {
 
 // ── asset ────────────────────────────────────────────────────────────────────────────────────
 
-const ASSETS = ["eid-repair.worker.js", "qpdf.js", "qpdf.wasm"] as const;
+const ASSETS = ["eid-repair.worker.js", "scan.js", "qpdf.js", "qpdf.wasm"] as const;
 
 interface Manifest {
   dir: string;
@@ -152,6 +150,8 @@ async function loadAssets(root: string, signal?: AbortSignal): Promise<{ worker:
 
 interface Done {
   type: "done";
+  /** Worker оролт, гаралтыг `findSignature`-аар шалгаж, цэвэр гарсан. */
+  scanned: true;
   pdf: ArrayBuffer;
   pages: number;
   warnings: number;
@@ -210,11 +210,9 @@ function runWorker(url: string, wasm: ArrayBuffer, pdf: Uint8Array, signal: Abor
 
 // ── гаралт ───────────────────────────────────────────────────────────────────────────────────
 
-/** wasm-ийн гаралтад итгэхгүй: `/pades`-ийн ижил бүтцийн шалгалт ба уншигчаар, гарын үсгийн хайлтаар дахин шалгана. */
+/** wasm-ийн гаралтад итгэхгүй: `/pades`-ийн ижил бүтцийн шалгалт ба уншигчаар дахин шалгана (гарын үсгийн хайлт — worker-т). */
 function checkOutput(pdf: Uint8Array, pages: number): void {
   if (pdf.length > MAX_REPAIR_BYTES) throw refused("OUTPUT_TOO_LARGE");
-  const finding = findSignature(pdf);
-  if (finding) throw refused(finding);
   let n = 0;
   try {
     checkStructure(pdf);
@@ -267,12 +265,10 @@ export async function repairPdf(file: Blob | Uint8Array, opts: RepairPdfOptions)
   const size = file instanceof Blob ? file.size : file.byteLength;
   if (size === 0 || size > MAX_REPAIR_BYTES) throw new RepairError("INPUT_TOO_LARGE", `PDF 1 – ${MAX_REPAIR_BYTES} байт байх ёстой`);
   const input = file instanceof Blob ? new Uint8Array(await file.arrayBuffer()) : file;
-  const finding = findSignature(input);
-  if (finding) throw refused(finding);
-
   const { worker, wasm } = await loadAssets(root, signal);
   if (signal?.aborted) throw abortError(signal);
   const done = await runWorker(worker, wasm, input, signal, timeoutMs);
+  if (done.scanned !== true) throw refused("REPAIR_FAILED", "worker гарын үсгийн шалгалт хийгээгүй");
   const pdf = new Uint8Array(done.pdf);
   checkOutput(pdf, done.pages);
   return { pdf, pages: done.pages, warnings: warningsOf(done, pdf.length) };
