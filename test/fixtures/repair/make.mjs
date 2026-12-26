@@ -120,6 +120,8 @@ const packedContent = (damage) => {
 export const lost = {
   "хуудас алга": () => makePdf({ set: { 2: "<< /Type /Pages /Kids [4 0 R 6 0 R 20 0 R] /Count 3 >>" }, startxref: 7 }),
   "хуудас алга (xref бүтэн)": () => makePdf({ set: { 2: "<< /Type /Pages /Kids [4 0 R 6 0 R 20 0 R] /Count 3 >>" }, size: 3 }),
+  "хуудасны оронд null": () => makePdf({ set: { 2: "<< /Type /Pages /Kids [4 0 R null 6 0 R] /Count 3 >>" }, startxref: 7 }),
+  "хуудас алга (хэт том дугаар)": () => makePdf({ set: { 2: "<< /Type /Pages /Kids [4 0 R 6 0 R 99999 0 R] /Count 3 >>" }, startxref: 7 }),
   "/Count зөрсөн": () => makePdf({ set: { 2: "<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 3 >>" }, size: 3 }),
   "хуудасны объект гэмтсэн": () => makePdf({ set: { 6: "<< /Type /Page ] ] ] ) >> >>" }, startxref: 7 }),
   "хуудасны объект хоосон": () => makePdf({ set: { 6: "" }, startxref: 7 }),

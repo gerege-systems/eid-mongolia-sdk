@@ -4,6 +4,7 @@
 // Rule: a copy is written only when nothing visible can have been lost or swapped. qpdf is a best-effort tool: it drops
 // pages, empties streams and picks between revisions with at most a warning. So the structure is checked here, and every
 // warning that is not on the `benign` list is a refusal. The list belongs to the pinned qpdf version: review it on upgrade.
+#include <qpdf/Buffer.hh>
 #include <qpdf/Constants.h>
 #include <qpdf/Pipeline.hh>
 #include <qpdf/Pl_Discard.hh>
@@ -11,6 +12,7 @@
 #include <qpdf/QPDFExc.hh>
 #include <qpdf/QPDFObjectHandle.hh>
 #include <qpdf/QPDFWriter.hh>
+#include <zlib.h>
 
 #include <cctype>
 #include <cstring>
@@ -331,8 +333,7 @@ namespace
         return trailers <= 1;
     }
 
-    // Every node has its kids and /Count is the number of pages below it. qpdf corrects /Count only when it drops a page,
-    // and that is never a benign warning.
+    // Every node has its kids and /Count is the number of pages below it.
     bool
     counted(QPDFObjectHandle node, int depth, long long& total)
     {
@@ -358,12 +359,48 @@ namespace
         return count.isInteger() && count.getIntValue() == below;
     }
 
+    // A complete zlib stream with the right checksum, or no data at all. qpdf accepts a wrong checksum silently.
+    bool
+    inflates(Buffer& in)
+    {
+        if (in.getSize() == 0) {
+            return true;
+        }
+        z_stream z{};
+        if (inflateInit(&z) != Z_OK) {
+            return false;
+        }
+        std::vector<unsigned char> out(1 << 16);
+        z.next_in = in.getBuffer();
+        z.avail_in = static_cast<uInt>(in.getSize());
+        int result = Z_OK;
+        while (result == Z_OK) {
+            z.next_out = out.data();
+            z.avail_out = static_cast<uInt>(out.size());
+            result = inflate(&z, Z_NO_FLUSH);
+        }
+        inflateEnd(&z);
+        return result == Z_STREAM_END;
+    }
+
+    // The checksum is checked when Flate is the outermost filter; the other cases rely on qpdf's decoder.
     bool
     decodes(QPDFObjectHandle stream)
     {
+        if (!stream.isStream()) {
+            return false;
+        }
+        auto filter = stream.getDict().getKey("/Filter");
+        if (filter.isArray() && filter.getArrayNItems() > 0) {
+            filter = filter.getArrayItem(0);
+        }
+        if ((filter.isNameAndEquals("/FlateDecode") || filter.isNameAndEquals("/Fl")) &&
+            !inflates(*stream.getRawStreamData())) {
+            return false;
+        }
         Pl_Discard discard;
         bool filtered = false;
-        return stream.isStream() && stream.pipeStreamData(&discard, &filtered, 0, qpdf_dl_generalized) && filtered;
+        return stream.pipeStreamData(&discard, &filtered, 0, qpdf_dl_generalized) && filtered;
     }
 
     // Everything the pages lead to is there. qpdf reads a reference to a missing object as null, without a warning, so a
@@ -477,7 +514,10 @@ namespace
             pages = static_cast<int>(pdf.getAllPages().size());
             auto root = pdf.getRoot();
             long long total = 0;
-            bool const whole = counted(root.getKey("/Pages"), 0, total) && total == pages && complete(root);
+            // qpdf flattens the page tree and corrects /Count when it drops a page, not always with a warning: a `null` kid
+            // has no owner to report to. Nothing else here pushes attributes, so that is the trace it leaves.
+            bool const whole = !pdf.everPushedInheritedAttributesToPages() &&
+                counted(root.getKey("/Pages"), 0, total) && total == pages && complete(root);
             collect();
             if (!unknown.empty() || !whole) {
                 message = unknown.empty() ? "a page, or an object that a page needs, is missing or damaged" : unknown;

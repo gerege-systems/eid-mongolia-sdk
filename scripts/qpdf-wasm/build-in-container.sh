@@ -40,7 +40,7 @@ LIBQPDF=$(find b-qpdf/libqpdf -name 'libqpdf*.a' | head -1)
 echo '== link'
 # No filesystem, no eval, one worker, no threads (so no COOP/COEP). Memory: 32 MiB growing to at most 256 MiB.
 # shellcheck disable=SC2086
-em++ -std=c++20 $FLAGS -DNDEBUG -Wall -I"$QPDF/include" /recipe/repair.cc "$LIBQPDF" "$P/lib/libjpeg.a" "$P/lib/libz.a" -o qpdf.js \
+em++ -std=c++20 $FLAGS -DNDEBUG -Wall -I"$QPDF/include" -I"$P/include" /recipe/repair.cc "$LIBQPDF" "$P/lib/libjpeg.a" "$P/lib/libz.a" -o qpdf.js \
   -sMODULARIZE=1 -sEXPORT_NAME=createEidRepair -sENVIRONMENT=worker -sFILESYSTEM=0 -sDYNAMIC_EXECUTION=0 \
   -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=33554432 -sMAXIMUM_MEMORY=268435456 -sSTACK_SIZE=4194304 \
   -sMIN_CHROME_VERSION=95 -sMIN_FIREFOX_VERSION=100 -sMIN_SAFARI_VERSION=150400 \
